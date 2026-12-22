@@ -245,6 +245,18 @@ module wfst_parser #(
     integer      p, q;
 
     always_comb begin : blk_cand_sort
+        dup_found = 1'b0;
+        dup_idx   = 2'd0;
+        sw_tmp_v  = 1'b0;
+        sw_tmp_s  = 8'd0;
+        sw_tmp_c  = 16'd0;
+        sw_tmp_a  = 7'd0;
+        sw_tmp_p  = 4'd0;
+        sw_tmp_u  = 4'd0;
+        sw_tmp_f  = 4'd0;
+        sw_tmp_e  = 1'b0;
+        do_swap   = 1'b0;
+
         for (p = 0; p < BEAM_K; p = p + 1) begin
             nxt_valid[p] = cand_valid[p];
             nxt_state[p] = cand_state[p];
