@@ -10,8 +10,8 @@ module iris_stage3_top
     parameter int unsigned BEAM_K          = 4,
     parameter int unsigned STATE_TTL_MS    = 50,
     parameter int unsigned EDGE_ROM_DEPTH  = 128,
-    parameter string       EDGE_HEX_FILE   = "rtl/wfst_edges.hex",
-    parameter string       OFFSET_HEX_FILE = "rtl/wfst_offsets.hex"
+    parameter              EDGE_HEX_FILE   = "rtl/wfst_edges.hex",
+    parameter              OFFSET_HEX_FILE = "rtl/wfst_offsets.hex"
 ) (
     input  logic        clk,
     input  logic        rst_n,

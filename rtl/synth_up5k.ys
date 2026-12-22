@@ -6,10 +6,7 @@
 #
 # Note: Use read_verilog -sv for SystemVerilog-2012 modules.
 
-read_verilog -sv rtl/iris_ns_pkg.sv
-read_verilog -sv rtl/token_ring_buf.sv
-read_verilog -sv rtl/wfst_parser.sv
-read_verilog -sv rtl/iris_stage3_top.sv
+read_verilog -sv rtl/iris_ns_pkg.sv rtl/token_ring_buf.sv rtl/wfst_parser.sv rtl/iris_stage3_top.sv
 
 hierarchy -check -top iris_stage3_top
 synth_ice40 -top iris_stage3_top -json build/iris_stage3_up5k.json

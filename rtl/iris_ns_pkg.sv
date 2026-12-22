@@ -161,9 +161,15 @@ package iris_ns_pkg;
     // -------------------------------------------------------------------------
     // Elaboration-time width checks (verified by simulators/linters)
     // -------------------------------------------------------------------------
+`ifdef YOSYS
+    localparam int unsigned IRIS_SYM_BITS         = 8;
+    localparam int unsigned WFST_EDGE_BITS        = 48;
+    localparam int unsigned IRIS_SCENE_TOKEN_BITS = 64;
+`else
     localparam int unsigned IRIS_SYM_BITS         = $bits(iris_sym_t);
     localparam int unsigned WFST_EDGE_BITS        = $bits(wfst_edge_t);
     localparam int unsigned IRIS_SCENE_TOKEN_BITS = $bits(iris_scene_token_t);
+`endif
 
     // Helper functions for byte-exact little-endian stream conversion
     function automatic logic [47:0] wfst_edge_to_le_bytes(input wfst_edge_t e);
