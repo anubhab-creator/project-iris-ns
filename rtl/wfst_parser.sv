@@ -256,6 +256,8 @@ module wfst_parser #(
         sw_tmp_f  = 4'd0;
         sw_tmp_e  = 1'b0;
         do_swap   = 1'b0;
+        p         = 0;
+        q         = 0;
 
         for (p = 0; p < BEAM_K; p = p + 1) begin
             nxt_valid[p] = cand_valid[p];
