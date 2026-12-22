@@ -1,0 +1,103 @@
+name: IRIS-NS CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system toolchain (gcc, iverilog, yosys)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc iverilog yosys
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy matplotlib pytest
+
+      - name: Export RTL ROMs and golden vectors
+        run: python sim/export_rtl_vectors.py
+
+      - name: Run pytest suite and assert 0 skipped tests
+        run: |
+          mkdir -p build
+          pytest -v --junitxml=build/pytest.xml
+          python - <<'EOF'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          tree = ET.parse("build/pytest.xml")
+          root = tree.getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+          tests = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          passed = tests - skipped - failures - errors
+          print(f"pytest summary: total={tests}, passed={passed}, skipped={skipped}, failures={failures}, errors={errors}")
+          if skipped != 0:
+              print(f"ERROR: Expected 0 skipped tests, got {skipped}", file=sys.stderr)
+              sys.exit(1)
+          if failures != 0 or errors != 0:
+              sys.exit(1)
+          if tests < 15:
+              print(f"ERROR: Expected at least 15 executed tests, got {tests}", file=sys.stderr)
+              sys.exit(1)
+          EOF
+
+      - name: Synthesize Stage 3 for Lattice iCE40 UP5K (Yosys)
+        run: |
+          mkdir -p build
+          yosys -s rtl/synth_up5k.ys | tee build/yosys_up5k.log
+          python - <<'EOF'
+          import os
+          import re
+          from pathlib import Path
+
+          log = Path("build/yosys_up5k.log").read_text(encoding="utf-8", errors="replace")
+          stat_idx = log.rfind("Printing statistics.")
+          section = log[stat_idx:] if stat_idx != -1 else log
+
+          cells = {}
+          for match in re.finditer(r"^\s*(SB_[A-Z0-9_]+)\s+(\d+)\s*$", section, re.MULTILINE):
+              cells[match.group(1)] = int(match.group(2))
+
+          lut4 = cells.get("SB_LUT4", 0)
+          dff_exact = cells.get("SB_DFF", 0)
+          dff_total = sum(v for k, v in cells.items() if k.startswith("SB_DFF"))
+          ebr = cells.get("SB_RAM40_4K", 0)
+          dff_breakdown = ", ".join(
+              f"`{k}`: {v}" for k, v in sorted(cells.items()) if k.startswith("SB_DFF")
+          ) or "none"
+
+          summary = "\n".join([
+              "### Lattice iCE40 UP5K Synthesis Utilization (`iris_stage3_top`)",
+              "",
+              "| Resource | Used | UP5K Budget | Utilization |",
+              "|---|---:|---:|---:|",
+              f"| `SB_LUT4` | {lut4} | 5,280 | {lut4 / 5280 * 100:.1f}% |",
+              f"| `SB_DFF` (exact) | {dff_exact} | — | — |",
+              f"| `SB_DFF*` (all FFs) | {dff_total} | 5,280 | {dff_total / 5280 * 100:.1f}% |",
+              f"| `SB_RAM40_4K` (EBR) | {ebr} | 30 | {ebr / 30 * 100:.1f}% |",
+              "",
+              f"Flip-flop primitive breakdown: {dff_breakdown}",
+              "",
+          ])
+          print(summary)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(summary)
+          EOF

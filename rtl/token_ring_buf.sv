@@ -1,0 +1,102 @@
+// Project IRIS-NS (Charter v2.2) — Phase 1B
+// 128-entry x 64-bit (1,024 B) synchronous circular token ring buffer.
+// Infers cleanly as dual-port BRAM / iCE40 EBR (SB_RAM40_4K) with write-through
+// bypass register to guarantee zero-bubble, stall-free read-after-write semantics.
+// Policy on full: circular overwrite-oldest, incrementing overflow_cnt.
+
+`ifndef IRIS_TOKEN_RING_BUF_SV
+`define IRIS_TOKEN_RING_BUF_SV
+
+module token_ring_buf #(
+    parameter int unsigned DEPTH      = 128,
+    parameter int unsigned DATA_WIDTH = 64,
+    parameter int unsigned ADDR_WIDTH = $clog2(DEPTH)
+) (
+    input  logic                   clk,
+    input  logic                   rst_n,
+
+    // Write port (from WFST parser)
+    input  logic                   wr_valid,
+    input  logic [DATA_WIDTH-1:0]  wr_data,
+
+    // Read port (valid/ready stream to host/MCU)
+    output logic                   rd_valid,
+    input  logic                   rd_ready,
+    output logic [DATA_WIDTH-1:0]  rd_data,
+
+    // Telemetry
+    output logic [ADDR_WIDTH:0]    fill_count,
+    output logic [15:0]            overflow_cnt
+);
+
+    // Dual-port memory array (inferred as BRAM / EBR)
+    logic [DATA_WIDTH-1:0] mem [0:DEPTH-1];
+    logic [DATA_WIDTH-1:0] mem_q;
+    logic [DATA_WIDTH-1:0] bypass_data;
+    logic                  bypass_en;
+
+    logic [ADDR_WIDTH-1:0] wr_ptr;
+    logic [ADDR_WIDTH-1:0] rd_ptr;
+    logic [ADDR_WIDTH-1:0] next_rd_ptr;
+    logic                  rd_fire;
+    logic                  is_full;
+    logic                  do_overwrite;
+
+    assign rd_valid     = (fill_count != '0);
+    assign rd_fire      = rd_valid && rd_ready;
+    assign is_full      = (fill_count == DEPTH[ADDR_WIDTH:0]);
+    assign do_overwrite = wr_valid && is_full && !rd_fire;
+    assign next_rd_ptr  = (rd_fire || do_overwrite)
+                          ? (rd_ptr + {{(ADDR_WIDTH-1){1'b0}}, 1'b1})
+                          : rd_ptr;
+    assign rd_data      = bypass_en ? bypass_data : mem_q;
+
+    // Synchronous BRAM write & read
+    always_ff @(posedge clk) begin
+        if (wr_valid) begin
+            mem[wr_ptr] <= wr_data;
+        end
+        mem_q <= mem[next_rd_ptr];
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wr_ptr       <= '0;
+            rd_ptr       <= '0;
+            fill_count   <= '0;
+            overflow_cnt <= 16'd0;
+            bypass_en    <= 1'b0;
+            bypass_data  <= '0;
+        end else begin
+            // Write-through bypass avoids 1-cycle stale read when writing into
+            // the slot that next_rd_ptr is simultaneously fetching.
+            if (wr_valid && (next_rd_ptr == wr_ptr)) begin
+                bypass_en   <= 1'b1;
+                bypass_data <= wr_data;
+            end else begin
+                bypass_en   <= 1'b0;
+            end
+
+            if (wr_valid) begin
+                wr_ptr <= wr_ptr + {{(ADDR_WIDTH-1){1'b0}}, 1'b1};
+            end
+
+            if (rd_fire || do_overwrite) begin
+                rd_ptr <= next_rd_ptr;
+            end
+
+            if (wr_valid && !rd_fire) begin
+                if (!is_full) begin
+                    fill_count <= fill_count + {{ADDR_WIDTH{1'b0}}, 1'b1};
+                end else begin
+                    overflow_cnt <= overflow_cnt + 16'd1;
+                end
+            end else if (!wr_valid && rd_fire) begin
+                fill_count <= fill_count - {{ADDR_WIDTH{1'b0}}, 1'b1};
+            end
+        end
+    end
+
+endmodule : token_ring_buf
+
+`endif // IRIS_TOKEN_RING_BUF_SV
