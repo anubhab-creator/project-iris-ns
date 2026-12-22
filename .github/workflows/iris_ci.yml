@@ -21,7 +21,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc iverilog yosys
-          if ! sudo apt-get install -y --no-install-recommends nextpnr-ice40 fpga-icestorm; then
+          if ! sudo apt-get install -y --no-install-recommends nextpnr-ice40 fpga-icestorm fpga-icestorm-chipdb; then
             echo "apt packages unavailable; falling back to OSS CAD Suite"
             curl -fsSL -o /tmp/oss-cad-suite.tgz \
               https://github.com/YosysHQ/oss-cad-suite-build/releases/latest/download/oss-cad-suite-linux-x64.tgz
