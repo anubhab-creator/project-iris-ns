@@ -66,7 +66,7 @@ module wfst_parser #(
     end
 
     // -------------------------------------------------------------------------
-    // FSM State Encoding (10 states, 4-bit)
+    // FSM State Encoding (11 states, 4-bit)
     // -------------------------------------------------------------------------
     localparam logic [3:0] ST_IDLE       = 4'd0;
     localparam logic [3:0] ST_EXPIRE     = 4'd1;
@@ -76,8 +76,9 @@ module wfst_parser #(
     localparam logic [3:0] ST_SCAN_EVAL  = 4'd5;
     localparam logic [3:0] ST_APPLY_SKIP = 4'd6;
     localparam logic [3:0] ST_INS_CMP    = 4'd7;
-    localparam logic [3:0] ST_INS_WR     = 4'd8;
-    localparam logic [3:0] ST_NORM_EMIT  = 4'd9;
+    localparam logic [3:0] ST_INS_RANK   = 4'd8;
+    localparam logic [3:0] ST_INS_WR     = 4'd9;
+    localparam logic [3:0] ST_NORM_EMIT  = 4'd10;
 
     logic [3:0] fsm;
 
@@ -131,7 +132,12 @@ module wfst_parser #(
     logic        ins_emit;
     logic        ins_ret_next_hyp; // 0: continue scanning edges, 1: advance h_idx
 
-    // Registered compare/rank result (breaks compare -> shift-write path)
+    // Registered stage B1: parallel compare flags (cuts comparator->priority-encode path)
+    logic [3:0]  eq_hit_q;
+    logic [3:0]  lt_slot_q;
+    logic [3:0]  dup_better_q;
+
+    // Registered stage B2: rank decision (cuts priority-encode->shift-write path)
     logic        wr_do;
     logic [1:0]  wr_pos;
     logic [1:0]  wr_end;
@@ -231,17 +237,17 @@ module wfst_parser #(
     assign dup_better[2] = eq_hit[2] && (ins_cost < cand_cost[2]);
     assign dup_better[3] = eq_hit[3] && (ins_cost < cand_cost[3]);
 
-    assign any_eq       = (eq_hit != 4'b0000);
-    assign eq_is_better = (dup_better != 4'b0000);
-    assign eq_idx       = eq_hit[0] ? 2'd0 :
-                          eq_hit[1] ? 2'd1 :
-                          eq_hit[2] ? 2'd2 : 2'd3;
+    assign any_eq       = (eq_hit_q != 4'b0000);
+    assign eq_is_better = (dup_better_q != 4'b0000);
+    assign eq_idx       = eq_hit_q[0] ? 2'd0 :
+                          eq_hit_q[1] ? 2'd1 :
+                          eq_hit_q[2] ? 2'd2 : 2'd3;
 
-    assign cmp_pos      = lt_slot[0] ? 2'd0 :
-                          lt_slot[1] ? 2'd1 :
-                          lt_slot[2] ? 2'd2 : 2'd3;
+    assign cmp_pos      = lt_slot_q[0] ? 2'd0 :
+                          lt_slot_q[1] ? 2'd1 :
+                          lt_slot_q[2] ? 2'd2 : 2'd3;
 
-    assign cmp_do       = any_eq ? eq_is_better : lt_slot[3];
+    assign cmp_do       = any_eq ? eq_is_better : lt_slot_q[3];
     assign cmp_end      = any_eq ? eq_idx       : 2'd3;
 
     // -------------------------------------------------------------------------
@@ -297,6 +303,9 @@ module wfst_parser #(
             ins_conf           <= 4'd0;
             ins_emit           <= 1'b0;
             ins_ret_next_hyp   <= 1'b0;
+            eq_hit_q           <= 4'd0;
+            lt_slot_q          <= 4'd0;
+            dup_better_q       <= 4'd0;
             wr_do              <= 1'b0;
             wr_pos             <= 2'd0;
             wr_end             <= 2'd0;
@@ -480,8 +489,17 @@ module wfst_parser #(
                     end
                 end
 
-                // Pipeline stage 1: register parallel rank & duplicate-state decision
+                // Pipeline stage 1: register parallel compare flags
                 ST_INS_CMP: begin
+                    cyc_cnt      <= cyc_cnt + 16'd1;
+                    eq_hit_q     <= eq_hit;
+                    lt_slot_q    <= lt_slot;
+                    dup_better_q <= dup_better;
+                    fsm          <= ST_INS_RANK;
+                end
+
+                // Pipeline stage 2: shallow 4-bit rank & duplicate-state decision
+                ST_INS_RANK: begin
                     cyc_cnt <= cyc_cnt + 16'd1;
                     wr_do   <= cmp_do;
                     wr_pos  <= cmp_pos;
@@ -489,7 +507,7 @@ module wfst_parser #(
                     fsm     <= ST_INS_WR;
                 end
 
-                // Pipeline stage 2: shallow 2:1 mux shift-insert into sorted cand[0..3]
+                // Pipeline stage 3: shallow 2:1 mux shift-insert into sorted cand[0..3]
                 ST_INS_WR: begin
                     cyc_cnt <= cyc_cnt + 16'd1;
                     if (wr_do) begin
