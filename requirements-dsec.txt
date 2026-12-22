@@ -1,0 +1,4 @@
+# Optional dependencies for loading real DSEC-Detection HDF5 event streams
+# Base CI does not install these packages to keep builds fast and lean.
+h5py>=3.10
+hdf5plugin>=4.4
