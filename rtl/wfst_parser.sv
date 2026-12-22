@@ -15,9 +15,7 @@
 `ifndef IRIS_WFST_PARSER_SV
 `define IRIS_WFST_PARSER_SV
 
-module wfst_parser
-    import iris_ns_pkg::*;
-#(
+module wfst_parser #(
     parameter int unsigned BEAM_K          = 4,
     parameter int unsigned STATE_TTL_MS    = 50,
     parameter int unsigned EDGE_ROM_DEPTH  = 128,
@@ -44,6 +42,8 @@ module wfst_parser
     output logic [15:0] max_cycles_per_sym,
     output logic [15:0] stall_error_cnt
 );
+
+    import iris_ns_pkg::*;
 
     localparam int unsigned S_IDLE = 0;
 

@@ -4,9 +4,7 @@
 `ifndef IRIS_STAGE3_TOP_SV
 `define IRIS_STAGE3_TOP_SV
 
-module iris_stage3_top
-    import iris_ns_pkg::*;
-#(
+module iris_stage3_top #(
     parameter int unsigned BEAM_K          = 4,
     parameter int unsigned STATE_TTL_MS    = 50,
     parameter int unsigned EDGE_ROM_DEPTH  = 128,
@@ -36,6 +34,8 @@ module iris_stage3_top
     output logic [15:0] max_cycles_per_sym,
     output logic [15:0] stall_error_cnt
 );
+
+    import iris_ns_pkg::*;
 
     logic        parser_tok_valid;
     logic [63:0] parser_tok_data;
