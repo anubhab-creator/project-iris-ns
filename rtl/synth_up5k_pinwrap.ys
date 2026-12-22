@@ -1,0 +1,8 @@
+# Project IRIS-NS (Charter v2.2) — Phase 1B
+# Yosys synthesis script for the pin-bounded Lattice iCE40 UP5K sg48 wrapper.
+
+read_verilog -sv rtl/iris_ns_pkg.sv rtl/token_ring_buf.sv rtl/wfst_parser.sv rtl/iris_stage3_top.sv rtl/iris_stage3_up5k_pinwrap.sv
+
+hierarchy -check -top iris_stage3_up5k_pinwrap
+synth_ice40 -top iris_stage3_up5k_pinwrap -json build/iris_stage3_pinwrap.json
+stat -top iris_stage3_up5k_pinwrap

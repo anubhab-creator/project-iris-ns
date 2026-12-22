@@ -106,3 +106,29 @@ def test_yosys_synthesis_if_tool_available() -> None:
         subprocess.run([yosys, "-s", str(REPO_ROOT / "rtl" / "synth_up5k.ys")], cwd=REPO_ROOT, check=True)
     except OSError as exc:
         pytest.skip(f"Yosys blocked by OS policy: {exc}")
+
+
+def test_pinwrap_rtl_simulation_if_tool_available() -> None:
+    iverilog = shutil.which("iverilog")
+    vvp = shutil.which("vvp")
+    if iverilog is None or vvp is None:
+        pytest.skip("RTL simulator (iverilog/vvp) not installed on this host")
+
+    out_vvp = REPO_ROOT / "rtl" / "tb_iris_stage3_pinwrap.vvp"
+    cmd_compile = [
+        iverilog,
+        "-g2012",
+        "-o", str(out_vvp),
+        str(REPO_ROOT / "rtl" / "iris_ns_pkg.sv"),
+        str(REPO_ROOT / "rtl" / "token_ring_buf.sv"),
+        str(REPO_ROOT / "rtl" / "wfst_parser.sv"),
+        str(REPO_ROOT / "rtl" / "iris_stage3_top.sv"),
+        str(REPO_ROOT / "rtl" / "iris_stage3_up5k_pinwrap.sv"),
+        str(REPO_ROOT / "rtl" / "tb_iris_stage3_pinwrap.sv"),
+    ]
+    try:
+        subprocess.run(cmd_compile, cwd=REPO_ROOT, check=True)
+        res = subprocess.run([vvp, str(out_vvp)], cwd=REPO_ROOT, check=True, capture_output=True, text=True)
+    except OSError as exc:
+        pytest.skip(f"RTL simulator blocked by OS policy: {exc}")
+    assert "PASS: Pinwrap bit-exact verification PASSED!" in res.stdout

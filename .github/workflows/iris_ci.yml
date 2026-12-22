@@ -17,10 +17,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install system toolchain (gcc, iverilog, yosys)
+      - name: Install system toolchain (gcc, iverilog, yosys, nextpnr-ice40, fpga-icestorm)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc iverilog yosys
+          if ! sudo apt-get install -y --no-install-recommends nextpnr-ice40 fpga-icestorm; then
+            echo "apt packages unavailable; falling back to OSS CAD Suite"
+            curl -fsSL -o /tmp/oss-cad-suite.tgz \
+              https://github.com/YosysHQ/oss-cad-suite-build/releases/latest/download/oss-cad-suite-linux-x64.tgz
+            mkdir -p "$HOME/oss-cad-suite-extract"
+            tar -xzf /tmp/oss-cad-suite.tgz -C "$HOME/oss-cad-suite-extract"
+            echo "$HOME/oss-cad-suite-extract/oss-cad-suite/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Install Python dependencies
         run: |
@@ -52,8 +60,8 @@ jobs:
               sys.exit(1)
           if failures != 0 or errors != 0:
               sys.exit(1)
-          if tests < 15:
-              print(f"ERROR: Expected at least 15 executed tests, got {tests}", file=sys.stderr)
+          if tests < 16:
+              print(f"ERROR: Expected at least 16 executed tests, got {tests}", file=sys.stderr)
               sys.exit(1)
           EOF
 
@@ -100,4 +108,83 @@ jobs:
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as fh:
                   fh.write(summary)
+          EOF
+
+      - name: Place-and-Route & Static Timing Analysis (UP5K sg48 @ 24 MHz)
+        run: |
+          chmod +x rtl/pnr_up5k.sh
+          bash rtl/pnr_up5k.sh
+          python - <<'EOF'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          yosys_log = Path("build/yosys_pinwrap.log").read_text(encoding="utf-8", errors="replace")
+          pnr_log = Path("build/nextpnr_pinwrap.log").read_text(encoding="utf-8", errors="replace")
+          rpt_text = Path("build/iris_stage3_pinwrap.rpt").read_text(encoding="utf-8", errors="replace")
+
+          # Parse Yosys cell counts for pinwrap
+          stat_idx = yosys_log.rfind("Printing statistics.")
+          section = yosys_log[stat_idx:] if stat_idx != -1 else yosys_log
+          cells = {}
+          for m in re.finditer(r"^\s*(SB_[A-Z0-9_]+)\s+(\d+)\s*$", section, re.MULTILINE):
+              cells[m.group(1)] = int(m.group(2))
+
+          lut4 = cells.get("SB_LUT4", 0)
+          dff_total = sum(v for k, v in cells.items() if k.startswith("SB_DFF"))
+          ebr = cells.get("SB_RAM40_4K", 0)
+
+          # Parse nextpnr-ice40 utilization (ICESTORM_LC, ICESTORM_RAM, SB_IO)
+          m_io = re.search(r"SB_IO:\s*(\d+)/\s*(\d+)", pnr_log)
+          io_used, io_tot = (int(m_io.group(1)), int(m_io.group(2))) if m_io else (0, 39)
+          m_lc = re.search(r"ICESTORM_LC:\s*(\d+)/\s*(\d+)", pnr_log)
+          lc_used, lc_tot = (int(m_lc.group(1)), int(m_lc.group(2))) if m_lc else (lut4, 5280)
+          m_ram = re.search(r"ICESTORM_RAM:\s*(\d+)/\s*(\d+)", pnr_log)
+          ram_used, ram_tot = (int(m_ram.group(1)), int(m_ram.group(2))) if m_ram else (ebr, 30)
+
+          # Parse nextpnr-ice40 Fmax
+          pnr_fmax_matches = re.findall(r"Max frequency for clock[^:]*:\s*([0-9.]+)\s*MHz", pnr_log)
+          pnr_fmax = float(pnr_fmax_matches[-1]) if pnr_fmax_matches else None
+
+          # Parse icetime delay and Fmax
+          m_icetime_delay = re.search(r"Total path delay:\s*([0-9.]+)\s*ns\s*\(([0-9.]+)\s*MHz\)", rpt_text)
+          if m_icetime_delay:
+              crit_ns = float(m_icetime_delay.group(1))
+              icetime_fmax = float(m_icetime_delay.group(2))
+          else:
+              crit_ns = None
+              icetime_fmax = None
+
+          # Print critical path excerpt for rapid debugging if below target
+          print("\n--- icetime report tail ---")
+          print("\n".join(rpt_text.splitlines()[-30:]))
+
+          fmax_check = icetime_fmax if icetime_fmax is not None else pnr_fmax
+          status = "PASS" if (fmax_check is not None and fmax_check >= 24.0) else "FAIL"
+
+          summary = "\n".join([
+              "### Post-P&R Timing Closure (`iris_stage3_up5k_pinwrap`, iCE40 UP5K `sg48`)",
+              "",
+              "| Metric | Result | Budget / Target | Status |",
+              "|---|---:|---:|---|",
+              f"| `nextpnr-ice40` Fmax | {f'{pnr_fmax:.2f} MHz' if pnr_fmax is not None else 'N/A'} | ≥ 24.0 MHz | {'PASS' if (pnr_fmax or 0) >= 24.0 else 'FAIL'} |",
+              f"| `icetime` Fmax | {f'{icetime_fmax:.2f} MHz' if icetime_fmax is not None else 'N/A'} | ≥ 24.0 MHz | {status} |",
+              f"| Critical path delay (`icetime`) | {f'{crit_ns:.2f} ns' if crit_ns is not None else 'N/A'} | ≤ 41.67 ns | {status} |",
+              f"| `SB_LUT4` (Yosys) | {lut4} | 5,280 | {lut4 / 5280 * 100:.1f}% |",
+              f"| `ICESTORM_LC` (post-P&R) | {lc_used} / {lc_tot} | 5,280 | {lc_used / lc_tot * 100:.1f}% |",
+              f"| `SB_DFF*` (all FFs) | {dff_total} | 5,280 | {dff_total / 5280 * 100:.1f}% |",
+              f"| `SB_RAM40_4K` / `ICESTORM_RAM` | {ram_used} / {ram_tot} (Yosys: {ebr}) | 30 | {ram_used / ram_tot * 100:.1f}% |",
+              f"| `SB_IO` (sg48 pins) | {io_used} / {io_tot} | 39 | {io_used / io_tot * 100:.1f}% |",
+              "",
+          ])
+          print(summary)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(summary)
+
+          if fmax_check is None or fmax_check < 24.0:
+              print(f"ERROR: Timing closure FAILED (Fmax={fmax_check} MHz < 24.0 MHz)", file=sys.stderr)
+              sys.exit(1)
           EOF
