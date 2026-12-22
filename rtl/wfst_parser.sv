@@ -43,9 +43,14 @@ module wfst_parser #(
     output logic [15:0] stall_error_cnt
 );
 
+`ifdef YOSYS
+    localparam int unsigned IRIS_WFST_MAX_STATES   = 128;
+    localparam logic [7:0]  IRIS_WFST_WILDCARD_SYM = 8'hFF;
+`else
     import iris_ns_pkg::*;
+`endif
 
-    localparam int unsigned S_IDLE = 0;
+    localparam logic [7:0] S_IDLE = 8'd0;
 
     // -------------------------------------------------------------------------
     // Synchronous WFST ROM / EBR Tables (<= 12.25 KB combined)
@@ -237,7 +242,7 @@ module wfst_parser #(
     logic [3:0]  sw_tmp_f;
     logic        sw_tmp_e;
     logic        do_swap;
-    int          p, q;
+    integer      p, q;
 
     always_comb begin : blk_cand_sort
         for (p = 0; p < BEAM_K; p = p + 1) begin
@@ -318,7 +323,7 @@ module wfst_parser #(
     assign edge_read_addr = edge_base + {6'd0, edge_idx};
 
     always_ff @(posedge clk) begin
-        if (fsm == ST_FETCH_OFF && h_idx < BEAM_K[2:0] && surv_valid[h_idx[1:0]]) begin
+        if (fsm == ST_FETCH_OFF && h_idx < BEAM_K && surv_valid[h_idx[1:0]]) begin
             off_q <= offset_rom[surv_state[h_idx[1:0]][6:0]];
         end
         if (fsm == ST_SCAN_REQ) begin
@@ -329,7 +334,7 @@ module wfst_parser #(
     // -------------------------------------------------------------------------
     // Main Sequential Viterbi Beam FSM
     // -------------------------------------------------------------------------
-    int          k;
+    integer      k;
     logic [1:0]  w_idx;
     logic [16:0] aged;
     logic [6:0]  new_age;
@@ -364,7 +369,7 @@ module wfst_parser #(
 
             for (k = 0; k < BEAM_K; k = k + 1) begin
                 beam_valid[k] <= (k == 0);
-                beam_state[k] <= S_IDLE[7:0];
+                beam_state[k] <= S_IDLE;
                 beam_cost[k]  <= 16'd0;
                 beam_age[k]   <= 7'd0;
                 beam_pred[k]  <= 4'd0;
@@ -427,10 +432,10 @@ module wfst_parser #(
                     for (k = 0; k < BEAM_K; k = k + 1) begin
                         if (beam_valid[k]) begin
                             aged    = {10'd0, beam_age[k]} + {1'b0, cur_dt_ms};
-                            new_age = (beam_state[k] == S_IDLE[7:0])
+                            new_age = (beam_state[k] == S_IDLE)
                                       ? 7'd0
                                       : ((aged > 17'd127) ? 7'd127 : aged[6:0]);
-                            if ((beam_state[k] == S_IDLE[7:0]) || (new_age <= STATE_TTL_MS[6:0])) begin
+                            if ((beam_state[k] == S_IDLE) || (new_age <= STATE_TTL_MS)) begin
                                 surv_valid[w_idx] <= 1'b1;
                                 surv_state[w_idx] <= beam_state[k];
                                 surv_cost[w_idx]  <= beam_cost[k];
@@ -445,7 +450,7 @@ module wfst_parser #(
                     end
                     if (!any_surv) begin
                         surv_valid[0] <= 1'b1;
-                        surv_state[0] <= S_IDLE[7:0];
+                        surv_state[0] <= S_IDLE;
                         surv_cost[0]  <= 16'd0;
                         surv_age[0]   <= 7'd0;
                         surv_pred[0]  <= 4'd0;
@@ -458,7 +463,7 @@ module wfst_parser #(
 
                 ST_FETCH_OFF: begin
                     cyc_cnt <= cyc_cnt + 16'd1;
-                    if (h_idx >= BEAM_K[2:0]) begin
+                    if (h_idx >= BEAM_K) begin
                         fsm <= ST_NORM_EMIT;
                     end else if (!surv_valid[h_idx[1:0]]) begin
                         h_idx <= h_idx + 3'd1;
@@ -542,7 +547,7 @@ module wfst_parser #(
                         stall_error_cnt <= stall_error_cnt + 16'd1;
                         for (k = 0; k < BEAM_K; k = k + 1) begin
                             beam_valid[k] <= (k == 0);
-                            beam_state[k] <= S_IDLE[7:0];
+                            beam_state[k] <= S_IDLE;
                             beam_cost[k]  <= 16'd0;
                             beam_age[k]   <= 7'd0;
                             beam_pred[k]  <= 4'd0;

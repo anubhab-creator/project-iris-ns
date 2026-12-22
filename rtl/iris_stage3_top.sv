@@ -35,7 +35,11 @@ module iris_stage3_top #(
     output logic [15:0] stall_error_cnt
 );
 
+`ifdef YOSYS
+    localparam int unsigned IRIS_TOKEN_RING_ENTRIES = 128;
+`else
     import iris_ns_pkg::*;
+`endif
 
     logic        parser_tok_valid;
     logic [63:0] parser_tok_data;
