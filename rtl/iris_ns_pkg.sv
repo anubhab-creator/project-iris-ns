@@ -171,24 +171,26 @@ package iris_ns_pkg;
     localparam int unsigned IRIS_SCENE_TOKEN_BITS = $bits(iris_scene_token_t);
 `endif
 
+`ifndef YOSYS
     // Helper functions for byte-exact little-endian stream conversion
     function automatic logic [47:0] wfst_edge_to_le_bytes(input wfst_edge_t e);
-        return {e.emit_token, e.ttl_ms,
-                e.cost_q8,
-                e.predicate_id, e.urgency_delta,
-                e.dst_state,
-                e.in_sym,
-                e.src_state};
+        wfst_edge_to_le_bytes = {e.emit_token, e.ttl_ms,
+                                 e.cost_q8,
+                                 e.predicate_id, e.urgency_delta,
+                                 e.dst_state,
+                                 e.in_sym,
+                                 e.src_state};
     endfunction
 
     function automatic logic [63:0] scene_token_to_le_bytes(input iris_scene_token_t t);
-        return {t.timestamp_ms,
-                t.ttc_ms,
-                t.urgency_tier, t.wfst_conf,
-                t.sector_id, t.anchor_class,
-                t.predicate_id,
-                t.track_id, t.subject_class};
+        scene_token_to_le_bytes = {t.timestamp_ms,
+                                   t.ttc_ms,
+                                   t.urgency_tier, t.wfst_conf,
+                                   t.sector_id, t.anchor_class,
+                                   t.predicate_id,
+                                   t.track_id, t.subject_class};
     endfunction
+`endif
 
 endpackage : iris_ns_pkg
 
