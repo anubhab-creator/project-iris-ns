@@ -128,7 +128,8 @@ def test_pinwrap_rtl_simulation_if_tool_available() -> None:
     ]
     try:
         subprocess.run(cmd_compile, cwd=REPO_ROOT, check=True)
-        res = subprocess.run([vvp, str(out_vvp)], cwd=REPO_ROOT, check=True, capture_output=True, text=True)
+        res = subprocess.run([vvp, str(out_vvp)], cwd=REPO_ROOT, capture_output=True, text=True)
     except OSError as exc:
         pytest.skip(f"RTL simulator blocked by OS policy: {exc}")
+    assert res.returncode == 0, f"vvp failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert "PASS: Pinwrap bit-exact verification PASSED!" in res.stdout

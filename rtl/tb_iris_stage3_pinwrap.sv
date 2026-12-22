@@ -111,6 +111,7 @@ module tb_iris_stage3_pinwrap;
         in_valid <= 1'b1;
         @(posedge clk);
         in_valid <= 1'b0;
+        @(posedge clk);
     endtask
 
     initial begin
