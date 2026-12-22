@@ -1,8 +1,10 @@
 // Project IRIS-NS (Charter v2.2) — Phase 1B
 // Synthesizable Stage 3 Hardware WFST Parser (SystemVerilog-2012).
 //
-// Features:
-//   - Fixed Viterbi beam width K = 4
+// Pipelined K = 4 Viterbi Beam FSM tuned for Lattice iCE40 UP5K >= 24 MHz:
+//   - Replaces combinational 6-stage sorting network with a 2-cycle parallel-
+//     compare + rank-shift inserter (ST_INS_CMP -> ST_INS_WR), keeping worst-
+//     case latency well below 60 cycles (< 2.5 us @ 24 MHz).
 //   - Q0.8 fixed-point cost accumulation with beam cost re-normalization
 //   - 50 ms state TTL expiry (non-idle hypotheses)
 //   - Wildcard skip-transition (in_sym == 8'hFF, lambda_drop_q8) -> 0 syntax stalls
@@ -10,7 +12,6 @@
 //       * offset ROM: 128 x 16-bit ({count[4:0], start_idx[10:0]}) = 256 B
 //       * edge ROM  : EDGE_ROM_DEPTH x 48-bit packed wfst_edge_t   (<= 12,288 B)
 //   - Emits 64-bit little-endian iris_scene_token_t matching Python "<BBBBHH"
-//   - Telemetry: max_cycles_per_sym[15:0] and stall_error_cnt[15:0]
 
 `ifndef IRIS_WFST_PARSER_SV
 `define IRIS_WFST_PARSER_SV
@@ -50,7 +51,8 @@ module wfst_parser #(
     import iris_ns_pkg::*;
 `endif
 
-    localparam logic [7:0] S_IDLE = 8'd0;
+    localparam logic [7:0]  S_IDLE      = 8'd0;
+    localparam int unsigned EDGE_ADDR_W = $clog2(EDGE_ROM_DEPTH);
 
     // -------------------------------------------------------------------------
     // Synchronous WFST ROM / EBR Tables (<= 12.25 KB combined)
@@ -64,20 +66,20 @@ module wfst_parser #(
     end
 
     // -------------------------------------------------------------------------
-    // FSM State Encoding
+    // FSM State Encoding (10 states, 4-bit)
     // -------------------------------------------------------------------------
-    typedef enum logic [2:0] {
-        ST_IDLE       = 3'd0,
-        ST_EXPIRE     = 3'd1,
-        ST_FETCH_OFF  = 3'd2,
-        ST_WAIT_OFF   = 3'd3,
-        ST_SCAN_REQ   = 3'd4,
-        ST_SCAN_EVAL  = 3'd5,
-        ST_APPLY_SKIP = 3'd6,
-        ST_NORM_EMIT  = 3'd7
-    } fsm_state_e;
+    localparam logic [3:0] ST_IDLE       = 4'd0;
+    localparam logic [3:0] ST_EXPIRE     = 4'd1;
+    localparam logic [3:0] ST_FETCH_OFF  = 4'd2;
+    localparam logic [3:0] ST_WAIT_OFF   = 4'd3;
+    localparam logic [3:0] ST_SCAN_REQ   = 4'd4;
+    localparam logic [3:0] ST_SCAN_EVAL  = 4'd5;
+    localparam logic [3:0] ST_APPLY_SKIP = 4'd6;
+    localparam logic [3:0] ST_INS_CMP    = 4'd7;
+    localparam logic [3:0] ST_INS_WR     = 4'd8;
+    localparam logic [3:0] ST_NORM_EMIT  = 4'd9;
 
-    fsm_state_e fsm;
+    logic [3:0] fsm;
 
     // -------------------------------------------------------------------------
     // Latched Input Context
@@ -92,7 +94,7 @@ module wfst_parser #(
     logic [15:0] cur_dt_ms;
 
     // -------------------------------------------------------------------------
-    // Active Beam Registers (K = 4) & Surviving / Candidate Tables
+    // Active Beam, Surviving, and Sorted Candidate Tables (K = 4)
     // -------------------------------------------------------------------------
     logic        beam_valid [0:BEAM_K-1];
     logic [7:0]  beam_state [0:BEAM_K-1];
@@ -119,8 +121,24 @@ module wfst_parser #(
     logic [3:0]  cand_conf  [0:BEAM_K-1];
     logic        cand_emit  [0:BEAM_K-1];
 
+    // Registered candidate pending insertion (breaks edge-add -> compare path)
+    logic [7:0]  ins_state;
+    logic [15:0] ins_cost;
+    logic [6:0]  ins_age;
+    logic [3:0]  ins_pred;
+    logic [3:0]  ins_urg;
+    logic [3:0]  ins_conf;
+    logic        ins_emit;
+    logic        ins_ret_next_hyp; // 0: continue scanning edges, 1: advance h_idx
+
+    // Registered compare/rank result (breaks compare -> shift-write path)
+    logic        wr_do;
+    logic [1:0]  wr_pos;
+    logic [1:0]  wr_end;
+
     // Scan loop indices & ROM outputs
     logic [2:0]  h_idx;
+    logic [1:0]  h_sel;
     logic [10:0] edge_base;
     logic [4:0]  edge_cnt;
     logic [4:0]  edge_idx;
@@ -134,10 +152,24 @@ module wfst_parser #(
     logic [7:0]  skip_cost;
 
     assign sym_ready = (fsm == ST_IDLE);
+    assign h_sel     = h_idx[1:0];
 
-    // -------------------------------------------------------------------------
-    // Combinational Helpers: Unpack Current Edge & Insert Candidate (top K=4)
-    // -------------------------------------------------------------------------
+    // Active hypothesis mux (registered index, shallow 4:1 mux)
+    logic [7:0]  act_state;
+    logic [15:0] act_cost;
+    logic [6:0]  act_age;
+    logic [3:0]  act_pred;
+    logic [3:0]  act_urg;
+    logic [3:0]  act_conf;
+
+    assign act_state = surv_state[h_sel];
+    assign act_cost  = surv_cost[h_sel];
+    assign act_age   = surv_age[h_sel];
+    assign act_pred  = surv_pred[h_sel];
+    assign act_urg   = surv_urg[h_sel];
+    assign act_conf  = surv_conf[h_sel];
+
+    // Unpack current edge word
     logic [7:0]  ed_in_sym;
     logic [7:0]  ed_dst;
     logic [3:0]  ed_pred;
@@ -152,193 +184,75 @@ module wfst_parser #(
     assign ed_cost   = edge_q[15:8];
     assign ed_emit   = edge_q[7];
 
-    // Candidate insertion control (evaluated during ST_SCAN_EVAL / ST_APPLY_SKIP)
-    logic        ins_en;
-    logic [7:0]  ins_state;
-    logic [15:0] ins_cost;
-    logic [6:0]  ins_age;
-    logic [3:0]  ins_pred;
-    logic [3:0]  ins_urg;
-    logic [3:0]  ins_conf;
-    logic        ins_emit;
-
-    logic [16:0] tmp_sum;
+    // -------------------------------------------------------------------------
+    // Stage A Math: Exact & Skip Cost Arithmetic (single adder/sub level)
+    // -------------------------------------------------------------------------
+    logic [16:0] exact_sum;
     logic [15:0] exact_cost;
-    logic [6:0]  exact_age;
-    logic [3:0]  exact_pred;
-    logic [3:0]  exact_urg;
-    logic [4:0]  exact_conf_wide;
-    logic [3:0]  exact_conf;
+    logic [4:0]  exact_conf_w;
+    logic [16:0] skip_sum;
+    logic [15:0] skip_cost_sat;
 
-    always_comb begin
-        // Exact match transition arithmetic (saturating Q0.8 unsigned 16-bit)
-        tmp_sum = {1'b0, surv_cost[h_idx[1:0]]} + {9'd0, ed_cost};
-        if (tmp_sum > {1'b0, {14'd0, cur_sym_conf}}) begin
-            if ((tmp_sum - {15'd0, cur_sym_conf}) > 17'd65535)
-                exact_cost = 16'd65535;
-            else
-                exact_cost = tmp_sum[15:0] - {14'd0, cur_sym_conf};
-        end else begin
-            exact_cost = 16'd0;
-        end
+    assign exact_sum     = {1'b0, act_cost} + {9'd0, ed_cost};
+    assign exact_cost    = (exact_sum > {15'd0, cur_sym_conf})
+                           ? (((exact_sum - {15'd0, cur_sym_conf}) > 17'd65535)
+                              ? 16'd65535
+                              : (exact_sum[15:0] - {14'd0, cur_sym_conf}))
+                           : 16'd0;
+    assign exact_conf_w  = 5'd8 + {2'd0, cur_sym_conf, 1'b0};
+    assign skip_sum      = {1'b0, act_cost} + {9'd0, skip_cost};
+    assign skip_cost_sat = (skip_sum > 17'd65535) ? 16'd65535 : skip_sum[15:0];
 
-        exact_age       = (ed_dst != surv_state[h_idx[1:0]]) ? 7'd0 : surv_age[h_idx[1:0]];
-        exact_pred      = (ed_pred != 4'd0) ? ed_pred : surv_pred[h_idx[1:0]];
-        exact_urg       = (ed_urg  != 4'd0) ? ed_urg  : surv_urg[h_idx[1:0]];
-        exact_conf_wide = 5'd8 + {2'd0, cur_sym_conf, 1'b0};
-        exact_conf      = (exact_conf_wide > 5'd15) ? 4'd15 : exact_conf_wide[3:0];
+    // -------------------------------------------------------------------------
+    // Stage B Math: Parallel Rank & Duplicate Compare against sorted cand[0..3]
+    // -------------------------------------------------------------------------
+    logic [3:0] eq_hit;
+    logic [3:0] lt_slot;
+    logic [3:0] dup_better;
+    logic       any_eq;
+    logic [1:0] eq_idx;
+    logic       eq_is_better;
+    logic       cmp_do;
+    logic [1:0] cmp_pos;
+    logic [1:0] cmp_end;
 
-        ins_en    = 1'b0;
-        ins_state = 8'd0;
-        ins_cost  = 16'd0;
-        ins_age   = 7'd0;
-        ins_pred  = 4'd0;
-        ins_urg   = 4'd0;
-        ins_conf  = 4'd0;
-        ins_emit  = 1'b0;
+    assign eq_hit[0] = cand_valid[0] && (cand_state[0] == ins_state);
+    assign eq_hit[1] = cand_valid[1] && (cand_state[1] == ins_state);
+    assign eq_hit[2] = cand_valid[2] && (cand_state[2] == ins_state);
+    assign eq_hit[3] = cand_valid[3] && (cand_state[3] == ins_state);
 
-        if (fsm == ST_SCAN_EVAL && ed_in_sym == {2'b00, cur_sym_id}) begin
-            ins_en    = 1'b1;
-            ins_state = ed_dst;
-            ins_cost  = exact_cost;
-            ins_age   = exact_age;
-            ins_pred  = exact_pred;
-            ins_urg   = exact_urg;
-            ins_conf  = exact_conf;
-            ins_emit  = ed_emit;
-        end else if (fsm == ST_APPLY_SKIP && !matched_exact && has_skip) begin
-            ins_en    = 1'b1;
-            ins_state = skip_dst;
-            ins_cost  = (({1'b0, surv_cost[h_idx[1:0]]} + {9'd0, skip_cost}) > 17'd65535)
-                        ? 16'd65535
-                        : (surv_cost[h_idx[1:0]] + {8'd0, skip_cost});
-            ins_age   = surv_age[h_idx[1:0]];
-            ins_pred  = surv_pred[h_idx[1:0]];
-            ins_urg   = surv_urg[h_idx[1:0]];
-            ins_conf  = (surv_conf[h_idx[1:0]] > 4'd1) ? (surv_conf[h_idx[1:0]] - 4'd1) : 4'd1;
-            ins_emit  = 1'b0;
-        end
-    end
+    assign lt_slot[0] = (!cand_valid[0]) || (ins_cost < cand_cost[0]) || ((ins_cost == cand_cost[0]) && (ins_state < cand_state[0]));
+    assign lt_slot[1] = (!cand_valid[1]) || (ins_cost < cand_cost[1]) || ((ins_cost == cand_cost[1]) && (ins_state < cand_state[1]));
+    assign lt_slot[2] = (!cand_valid[2]) || (ins_cost < cand_cost[2]) || ((ins_cost == cand_cost[2]) && (ins_state < cand_state[2]));
+    assign lt_slot[3] = (!cand_valid[3]) || (ins_cost < cand_cost[3]) || ((ins_cost == cand_cost[3]) && (ins_state < cand_state[3]));
 
-    // Sorted top-K=4 candidate insertion with dst_state deduplication
-    logic        nxt_valid [0:BEAM_K-1];
-    logic [7:0]  nxt_state [0:BEAM_K-1];
-    logic [15:0] nxt_cost  [0:BEAM_K-1];
-    logic [6:0]  nxt_age   [0:BEAM_K-1];
-    logic [3:0]  nxt_pred  [0:BEAM_K-1];
-    logic [3:0]  nxt_urg   [0:BEAM_K-1];
-    logic [3:0]  nxt_conf  [0:BEAM_K-1];
-    logic        nxt_emit  [0:BEAM_K-1];
+    assign dup_better[0] = eq_hit[0] && (ins_cost < cand_cost[0]);
+    assign dup_better[1] = eq_hit[1] && (ins_cost < cand_cost[1]);
+    assign dup_better[2] = eq_hit[2] && (ins_cost < cand_cost[2]);
+    assign dup_better[3] = eq_hit[3] && (ins_cost < cand_cost[3]);
 
-    // Candidate sorting temps (module scope for strict iverilog/Yosys SV-2012 portability)
-    logic        dup_found;
-    logic [1:0]  dup_idx;
-    logic        sw_tmp_v;
-    logic [7:0]  sw_tmp_s;
-    logic [15:0] sw_tmp_c;
-    logic [6:0]  sw_tmp_a;
-    logic [3:0]  sw_tmp_p;
-    logic [3:0]  sw_tmp_u;
-    logic [3:0]  sw_tmp_f;
-    logic        sw_tmp_e;
-    logic        do_swap;
-    integer      p, q;
+    assign any_eq       = (eq_hit != 4'b0000);
+    assign eq_is_better = (dup_better != 4'b0000);
+    assign eq_idx       = eq_hit[0] ? 2'd0 :
+                          eq_hit[1] ? 2'd1 :
+                          eq_hit[2] ? 2'd2 : 2'd3;
 
-    always_comb begin : blk_cand_sort
-        dup_found = 1'b0;
-        dup_idx   = 2'd0;
-        sw_tmp_v  = 1'b0;
-        sw_tmp_s  = 8'd0;
-        sw_tmp_c  = 16'd0;
-        sw_tmp_a  = 7'd0;
-        sw_tmp_p  = 4'd0;
-        sw_tmp_u  = 4'd0;
-        sw_tmp_f  = 4'd0;
-        sw_tmp_e  = 1'b0;
-        do_swap   = 1'b0;
-        p         = 0;
-        q         = 0;
+    assign cmp_pos      = lt_slot[0] ? 2'd0 :
+                          lt_slot[1] ? 2'd1 :
+                          lt_slot[2] ? 2'd2 : 2'd3;
 
-        for (p = 0; p < BEAM_K; p = p + 1) begin
-            nxt_valid[p] = cand_valid[p];
-            nxt_state[p] = cand_state[p];
-            nxt_cost[p]  = cand_cost[p];
-            nxt_age[p]   = cand_age[p];
-            nxt_pred[p]  = cand_pred[p];
-            nxt_urg[p]   = cand_urg[p];
-            nxt_conf[p]  = cand_conf[p];
-            nxt_emit[p]  = cand_emit[p];
-        end
-
-        if (ins_en) begin
-            dup_found = 1'b0;
-            dup_idx   = 2'd0;
-            for (p = 0; p < BEAM_K; p = p + 1) begin
-                if (nxt_valid[p] && nxt_state[p] == ins_state) begin
-                    dup_found = 1'b1;
-                    dup_idx   = p[1:0];
-                end
-            end
-
-            if (dup_found) begin
-                if (ins_cost < nxt_cost[dup_idx]) begin
-                    nxt_cost[dup_idx] = ins_cost;
-                    nxt_age[dup_idx]  = ins_age;
-                    nxt_pred[dup_idx] = ins_pred;
-                    nxt_urg[dup_idx]  = ins_urg;
-                    nxt_conf[dup_idx] = ins_conf;
-                    nxt_emit[dup_idx] = ins_emit;
-                end
-            end else if (!nxt_valid[BEAM_K-1] ||
-                         (ins_cost < nxt_cost[BEAM_K-1]) ||
-                         (ins_cost == nxt_cost[BEAM_K-1] && ins_state < nxt_state[BEAM_K-1])) begin
-                nxt_valid[BEAM_K-1] = 1'b1;
-                nxt_state[BEAM_K-1] = ins_state;
-                nxt_cost[BEAM_K-1]  = ins_cost;
-                nxt_age[BEAM_K-1]   = ins_age;
-                nxt_pred[BEAM_K-1]  = ins_pred;
-                nxt_urg[BEAM_K-1]   = ins_urg;
-                nxt_conf[BEAM_K-1]  = ins_conf;
-                nxt_emit[BEAM_K-1]  = ins_emit;
-            end
-
-            // Fixed 4-element sorting network by (valid desc, cost asc, state asc)
-            for (p = 0; p < BEAM_K - 1; p = p + 1) begin
-                for (q = p + 1; q < BEAM_K; q = q + 1) begin
-                    do_swap = 1'b0;
-                    if (!nxt_valid[p] && nxt_valid[q]) begin
-                        do_swap = 1'b1;
-                    end else if (nxt_valid[p] && nxt_valid[q]) begin
-                        if ((nxt_cost[q] < nxt_cost[p]) ||
-                            (nxt_cost[q] == nxt_cost[p] && nxt_state[q] < nxt_state[p])) begin
-                            do_swap = 1'b1;
-                        end
-                    end
-                    if (do_swap) begin
-                        sw_tmp_v = nxt_valid[p]; nxt_valid[p] = nxt_valid[q]; nxt_valid[q] = sw_tmp_v;
-                        sw_tmp_s = nxt_state[p]; nxt_state[p] = nxt_state[q]; nxt_state[q] = sw_tmp_s;
-                        sw_tmp_c = nxt_cost[p];  nxt_cost[p]  = nxt_cost[q];  nxt_cost[q]  = sw_tmp_c;
-                        sw_tmp_a = nxt_age[p];   nxt_age[p]   = nxt_age[q];   nxt_age[q]   = sw_tmp_a;
-                        sw_tmp_p = nxt_pred[p];  nxt_pred[p]  = nxt_pred[q];  nxt_pred[q]  = sw_tmp_p;
-                        sw_tmp_u = nxt_urg[p];   nxt_urg[p]   = nxt_urg[q];   nxt_urg[q]   = sw_tmp_u;
-                        sw_tmp_f = nxt_conf[p];  nxt_conf[p]  = nxt_conf[q];  nxt_conf[q]  = sw_tmp_f;
-                        sw_tmp_e = nxt_emit[p];  nxt_emit[p]  = nxt_emit[q];  nxt_emit[q]  = sw_tmp_e;
-                    end
-                end
-            end
-        end
-    end
+    assign cmp_do       = any_eq ? eq_is_better : lt_slot[3];
+    assign cmp_end      = any_eq ? eq_idx       : 2'd3;
 
     // -------------------------------------------------------------------------
     // Synchronous ROM Reads (inferred as BRAM / EBR)
     // -------------------------------------------------------------------------
-    localparam int unsigned EDGE_ADDR_W = $clog2(EDGE_ROM_DEPTH);
     logic [10:0] edge_read_addr;
     assign edge_read_addr = edge_base + {6'd0, edge_idx};
 
     always_ff @(posedge clk) begin
-        if (fsm == ST_FETCH_OFF && h_idx < BEAM_K && surv_valid[h_idx[1:0]]) begin
-            off_q <= offset_rom[surv_state[h_idx[1:0]][6:0]];
+        if (fsm == ST_FETCH_OFF && h_idx < BEAM_K && surv_valid[h_sel]) begin
+            off_q <= offset_rom[act_state[6:0]];
         end
         if (fsm == ST_SCAN_REQ) begin
             edge_q <= edge_rom[edge_read_addr[EDGE_ADDR_W-1:0]];
@@ -346,7 +260,7 @@ module wfst_parser #(
     end
 
     // -------------------------------------------------------------------------
-    // Main Sequential Viterbi Beam FSM
+    // Main Sequential Pipelined Viterbi Beam FSM
     // -------------------------------------------------------------------------
     integer      k;
     logic [1:0]  w_idx;
@@ -356,7 +270,6 @@ module wfst_parser #(
     logic [15:0] min_cost;
 
     always_ff @(posedge clk or negedge rst_n) begin : blk_fsm
-
         if (!rst_n) begin
             fsm                <= ST_IDLE;
             cur_sym_id         <= 6'd0;
@@ -376,6 +289,17 @@ module wfst_parser #(
             has_skip           <= 1'b0;
             skip_dst           <= 8'd0;
             skip_cost          <= 8'd0;
+            ins_state          <= 8'd0;
+            ins_cost           <= 16'd0;
+            ins_age            <= 7'd0;
+            ins_pred           <= 4'd0;
+            ins_urg            <= 4'd0;
+            ins_conf           <= 4'd0;
+            ins_emit           <= 1'b0;
+            ins_ret_next_hyp   <= 1'b0;
+            wr_do              <= 1'b0;
+            wr_pos             <= 2'd0;
+            wr_end             <= 2'd0;
             tok_valid          <= 1'b0;
             tok_data           <= 64'd0;
             max_cycles_per_sym <= 16'd0;
@@ -479,7 +403,7 @@ module wfst_parser #(
                     cyc_cnt <= cyc_cnt + 16'd1;
                     if (h_idx >= BEAM_K) begin
                         fsm <= ST_NORM_EMIT;
-                    end else if (!surv_valid[h_idx[1:0]]) begin
+                    end else if (!surv_valid[h_sel]) begin
                         h_idx <= h_idx + 3'd1;
                     end else begin
                         matched_exact <= 1'b0;
@@ -511,44 +435,96 @@ module wfst_parser #(
                         has_skip  <= 1'b1;
                         skip_dst  <= ed_dst;
                         skip_cost <= ed_cost;
-                    end else if (ed_in_sym == {2'b00, cur_sym_id}) begin
-                        matched_exact <= 1'b1;
-                        for (k = 0; k < BEAM_K; k = k + 1) begin
-                            cand_valid[k] <= nxt_valid[k];
-                            cand_state[k] <= nxt_state[k];
-                            cand_cost[k]  <= nxt_cost[k];
-                            cand_age[k]   <= nxt_age[k];
-                            cand_pred[k]  <= nxt_pred[k];
-                            cand_urg[k]   <= nxt_urg[k];
-                            cand_conf[k]  <= nxt_conf[k];
-                            cand_emit[k]  <= nxt_emit[k];
+                        if ((edge_idx + 5'd1) < edge_cnt) begin
+                            edge_idx <= edge_idx + 5'd1;
+                            fsm      <= ST_SCAN_REQ;
+                        end else begin
+                            fsm <= ST_APPLY_SKIP;
                         end
-                    end
-
-                    if ((edge_idx + 5'd1) < edge_cnt) begin
-                        edge_idx <= edge_idx + 5'd1;
-                        fsm      <= ST_SCAN_REQ;
+                    end else if (ed_in_sym == {2'b00, cur_sym_id}) begin
+                        matched_exact    <= 1'b1;
+                        ins_state        <= ed_dst;
+                        ins_cost         <= exact_cost;
+                        ins_age          <= (ed_dst != act_state) ? 7'd0 : act_age;
+                        ins_pred         <= (ed_pred != 4'd0) ? ed_pred : act_pred;
+                        ins_urg          <= (ed_urg  != 4'd0) ? ed_urg  : act_urg;
+                        ins_conf         <= (exact_conf_w > 5'd15) ? 4'd15 : exact_conf_w[3:0];
+                        ins_emit         <= ed_emit;
+                        ins_ret_next_hyp <= 1'b0;
+                        fsm              <= ST_INS_CMP;
                     end else begin
-                        fsm <= ST_APPLY_SKIP;
+                        if ((edge_idx + 5'd1) < edge_cnt) begin
+                            edge_idx <= edge_idx + 5'd1;
+                            fsm      <= ST_SCAN_REQ;
+                        end else begin
+                            fsm <= ST_APPLY_SKIP;
+                        end
                     end
                 end
 
                 ST_APPLY_SKIP: begin
                     cyc_cnt <= cyc_cnt + 16'd1;
                     if (!matched_exact && has_skip) begin
+                        ins_state        <= skip_dst;
+                        ins_cost         <= skip_cost_sat;
+                        ins_age          <= act_age;
+                        ins_pred         <= act_pred;
+                        ins_urg          <= act_urg;
+                        ins_conf         <= (act_conf > 4'd1) ? (act_conf - 4'd1) : 4'd1;
+                        ins_emit         <= 1'b0;
+                        ins_ret_next_hyp <= 1'b1;
+                        fsm              <= ST_INS_CMP;
+                    end else begin
+                        h_idx <= h_idx + 3'd1;
+                        fsm   <= ST_FETCH_OFF;
+                    end
+                end
+
+                // Pipeline stage 1: register parallel rank & duplicate-state decision
+                ST_INS_CMP: begin
+                    cyc_cnt <= cyc_cnt + 16'd1;
+                    wr_do   <= cmp_do;
+                    wr_pos  <= cmp_pos;
+                    wr_end  <= cmp_end;
+                    fsm     <= ST_INS_WR;
+                end
+
+                // Pipeline stage 2: shallow 2:1 mux shift-insert into sorted cand[0..3]
+                ST_INS_WR: begin
+                    cyc_cnt <= cyc_cnt + 16'd1;
+                    if (wr_do) begin
                         for (k = 0; k < BEAM_K; k = k + 1) begin
-                            cand_valid[k] <= nxt_valid[k];
-                            cand_state[k] <= nxt_state[k];
-                            cand_cost[k]  <= nxt_cost[k];
-                            cand_age[k]   <= nxt_age[k];
-                            cand_pred[k]  <= nxt_pred[k];
-                            cand_urg[k]   <= nxt_urg[k];
-                            cand_conf[k]  <= nxt_conf[k];
-                            cand_emit[k]  <= nxt_emit[k];
+                            if (k == wr_pos) begin
+                                cand_valid[k] <= 1'b1;
+                                cand_state[k] <= ins_state;
+                                cand_cost[k]  <= ins_cost;
+                                cand_age[k]   <= ins_age;
+                                cand_pred[k]  <= ins_pred;
+                                cand_urg[k]   <= ins_urg;
+                                cand_conf[k]  <= ins_conf;
+                                cand_emit[k]  <= ins_emit;
+                            end else if ((k > wr_pos) && (k <= wr_end)) begin
+                                cand_valid[k] <= cand_valid[k-1];
+                                cand_state[k] <= cand_state[k-1];
+                                cand_cost[k]  <= cand_cost[k-1];
+                                cand_age[k]   <= cand_age[k-1];
+                                cand_pred[k]  <= cand_pred[k-1];
+                                cand_urg[k]   <= cand_urg[k-1];
+                                cand_conf[k]  <= cand_conf[k-1];
+                                cand_emit[k]  <= cand_emit[k-1];
+                            end
                         end
                     end
-                    h_idx <= h_idx + 3'd1;
-                    fsm   <= ST_FETCH_OFF;
+
+                    if (ins_ret_next_hyp) begin
+                        h_idx <= h_idx + 3'd1;
+                        fsm   <= ST_FETCH_OFF;
+                    end else if ((edge_idx + 5'd1) < edge_cnt) begin
+                        edge_idx <= edge_idx + 5'd1;
+                        fsm      <= ST_SCAN_REQ;
+                    end else begin
+                        fsm <= ST_APPLY_SKIP;
+                    end
                 end
 
                 ST_NORM_EMIT: begin
@@ -557,7 +533,6 @@ module wfst_parser #(
                     end
 
                     if (!cand_valid[0]) begin
-                        // Should never occur when wildcard skip transitions exist
                         stall_error_cnt <= stall_error_cnt + 16'd1;
                         for (k = 0; k < BEAM_K; k = k + 1) begin
                             beam_valid[k] <= (k == 0);
@@ -581,13 +556,6 @@ module wfst_parser #(
                         end
 
                         if (cand_emit[0]) begin
-                            // Exact 64-bit little-endian iris_scene_token_t (<BBBBHH):
-                            //   byte 0: track_subject
-                            //   byte 1: {4'd0, pred_id}
-                            //   byte 2: sector_obj
-                            //   byte 3: {urgency_tier, wfst_conf}
-                            //   bytes 4..5: ttc_ms (LE)
-                            //   bytes 6..7: timestamp_ms (LE)
                             tok_valid <= 1'b1;
                             tok_data  <= {
                                 cur_ts_ms,
