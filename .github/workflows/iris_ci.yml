@@ -33,7 +33,7 @@ jobs:
       - name: Run pytest suite and assert 0 skipped tests
         run: |
           mkdir -p build
-          pytest -v --junitxml=build/pytest.xml
+          python -m pytest -v --junitxml=build/pytest.xml
           python - <<'EOF'
           import sys
           import xml.etree.ElementTree as ET
