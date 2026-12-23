@@ -4,3 +4,5 @@ __pycache__/
 *.vvp
 *.vcd
 build/
+data/
+*.mp4

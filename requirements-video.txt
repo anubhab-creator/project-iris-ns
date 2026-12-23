@@ -1,0 +1,2 @@
+# Optional video I/O dependencies for Video-to-DVS demo pipeline
+opencv-python-headless>=4.9

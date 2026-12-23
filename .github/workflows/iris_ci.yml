@@ -33,7 +33,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy matplotlib pytest
+          pip install numpy matplotlib pytest opencv-python-headless
 
       - name: Export RTL ROMs and golden vectors
         run: python sim/export_rtl_vectors.py
@@ -60,8 +60,8 @@ jobs:
               sys.exit(1)
           if failures != 0 or errors != 0:
               sys.exit(1)
-          if tests < 20:
-              print(f"ERROR: Expected at least 20 executed tests, got {tests}", file=sys.stderr)
+          if tests < 23:
+              print(f"ERROR: Expected at least 23 executed tests, got {tests}", file=sys.stderr)
               sys.exit(1)
           EOF
 

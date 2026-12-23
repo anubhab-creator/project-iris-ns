@@ -42,7 +42,19 @@ Event-Driven Neuromorphic Vision & Bounded Neuro-Symbolic Scene-Graph Parser.
 | Phase 1B (UP5K `sg48` P&R) | `nextpnr-ice40` / `icetime` Fmax (`40.20 ns`) | **`25.42 MHz` / `24.87 MHz`** | `≥ 24.0 MHz` | PASS |
 | Phase 1B (UP5K `sg48` P&R) | `SB_LUT4` / `ICESTORM_LC` / `SB_RAM40_4K` / `SB_IO` | `1,681` / `2,234` / `7` / `25` | `5,280` / `5,280` / `30` / `39` | PASS |
 
-## Phase 1C — Running on Real DSEC-Detection Street Sequences
+## Phase 1C — Video-to-DVS Demo & Real DSEC-Detection Sequences
+
+**Run directly on any `.mp4` / `.avi` street, dashcam, or walking video** (no external dataset download needed):
+```bash
+pip install -r requirements-video.txt
+python sim/run_video_demo.py --video path/to/street.mp4 --duration-sec 5.0
+```
+Outputs a 3-panel side-by-side annotated MP4 (`sim/video_demo_out.mp4`: RGB HUD | ON/OFF DVS | `16×16` divergence heatmap & WFST beam cost) and summary figure (`sim/phase1c_video_demo.png`). Run offline without a video using:
+```bash
+python sim/run_video_demo.py --demo-clip
+```
+
+**Or run on real DSEC-Detection sequences** (when `dsec.ifi.uzh.ch` is accessible):
 
 1. **Install optional HDF5 dependencies** (kept out of base CI):
    ```bash
