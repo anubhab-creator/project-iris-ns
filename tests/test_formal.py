@@ -25,7 +25,7 @@ def _run_or_check_sby(name: str, tasks: tuple[str, ...]) -> None:
 
     BUILD_FORMAL.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        ["sby", "-f", "-d", str(BUILD_FORMAL / name), str(sby_file)],
+        ["sby", "-f", "--prefix", str(BUILD_FORMAL / name), str(sby_file)],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
