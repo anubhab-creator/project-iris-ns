@@ -20,7 +20,7 @@ jobs:
       - name: Install system toolchain (gcc, iverilog, yosys, z3, nextpnr-ice40, fpga-icestorm)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc iverilog yosys z3 python3-click
+          sudo apt-get install -y --no-install-recommends gcc iverilog yosys z3 yices2 python3-click
           if ! sudo apt-get install -y --no-install-recommends nextpnr-ice40 fpga-icestorm fpga-icestorm-chipdb; then
             echo "apt packages unavailable; falling back to OSS CAD Suite"
             curl -fsSL -o /tmp/oss-cad-suite.tgz \
@@ -54,12 +54,12 @@ jobs:
           from pathlib import Path
 
           rows = [
-              ("`token_ring_buf`", "`prove` (D=128 k-ind) + `cover` (D=8, d=16)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf"),
-              ("`wfst_parser`", "`bmc` (d=120) + `cover` (d=40)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
-              ("`iris_stage3_top`", "`bmc` (d=120) + `cover` (d=40)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
+              ("`token_ring_buf`", "`prove` (D=128 k-ind, Z3) + `cover` (D=8, d=16, Z3)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf"),
+              ("`wfst_parser`", "`bmc` (d=120, ABC/BMC3) + `cover` (d=40, Yices2)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
+              ("`iris_stage3_top`", "`bmc` (d=120, Yices2) + `cover` (d=40, Yices2)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
           ]
           lines = [
-              "### Formal Verification (`SymbiYosys + Z3`)",
+              "### Formal Verification (`SymbiYosys + Z3 / Yices2 / ABC`)",
               "",
               "| Target | Mode | Proven Bounds / Properties | Status |",
               "|---|---|---|---|",
