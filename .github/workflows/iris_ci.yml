@@ -49,24 +49,24 @@ jobs:
       - name: Export RTL ROMs and golden vectors
         run: python sim/export_rtl_vectors.py
 
-      - name: Formal Verification (SymbiYosys + Z3 / btormc)
+      - name: Formal Verification (SymbiYosys + Z3 / Bitwuzla)
         run: |
           export PATH="$HOME/oss-cad-formal/oss-cad-suite/bin:$PATH"
           mkdir -p build/formal
           timeout 60 sby -f --prefix build/formal/token_ring_buf rtl/formal/token_ring_buf.sby
-          timeout 240 sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
-          timeout 240 sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
+          timeout 360 sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
+          timeout 360 sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
           python - <<'EOF'
           import os
           from pathlib import Path
 
           rows = [
               ("`token_ring_buf`", "`prove` (D=128 k-ind, Z3) + `cover` (D=8, d=16, Z3)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf"),
-              ("`wfst_parser`", "`bmc` (d=120, btormc) + `cover` (d=45, Z3)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
-              ("`iris_stage3_top`", "`bmc` (d=120, btormc) + `cover` (d=50, Z3)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
+              ("`wfst_parser`", "`bmc` (d=120, Bitwuzla) + `cover` (d=45, Z3)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
+              ("`iris_stage3_top`", "`bmc` (d=120, Bitwuzla) + `cover` (d=50, Z3)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
           ]
           lines = [
-              "### Formal Verification (`SymbiYosys + Z3 / btormc`)",
+              "### Formal Verification (`SymbiYosys + Z3 / Bitwuzla`)",
               "",
               "| Target | Mode | Proven Bounds / Properties | Status |",
               "|---|---|---|---|",
