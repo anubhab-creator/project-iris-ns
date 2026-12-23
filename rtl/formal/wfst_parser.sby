@@ -19,6 +19,6 @@ prep -top wfst_parser
 async2sync
 
 [files]
-../wfst_parser.sv
-../wfst_edges.hex
-../wfst_offsets.hex
+rtl/wfst_parser.sv
+rtl/wfst_edges.hex
+rtl/wfst_offsets.hex

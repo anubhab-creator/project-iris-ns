@@ -19,8 +19,8 @@ prep -top iris_stage3_top
 async2sync
 
 [files]
-../token_ring_buf.sv
-../wfst_parser.sv
-../iris_stage3_top.sv
-../wfst_edges.hex
-../wfst_offsets.hex
+rtl/token_ring_buf.sv
+rtl/wfst_parser.sv
+rtl/iris_stage3_top.sv
+rtl/wfst_edges.hex
+rtl/wfst_offsets.hex
