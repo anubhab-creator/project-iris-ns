@@ -622,16 +622,19 @@ module wfst_parser #(
 
     always @(posedge clk) begin
         if (f_past_valid && rst_n) begin
-            // Hard real-time WCET bound: <= 120 cycles (<= 5.0 us @ 24 MHz)
-            assert(f_busy_cycles <= 16'd120);
-            // Zero deadlock / stall-freedom
-            assert(stall_error_cnt == 16'd0);
-            // Beam capacity & valid state ID bounds
-            assert(f_beam_cnt <= BEAM_K[2:0]);
-            if (beam_valid[0]) assert(beam_state[0] < 8'd128);
-            if (beam_valid[1]) assert(beam_state[1] < 8'd128);
-            if (beam_valid[2]) assert(beam_state[2] < 8'd128);
-            if (beam_valid[3]) assert(beam_state[3] < 8'd128);
+            // Combined invariant check (1 solver query/step):
+            //  - Hard real-time WCET <= 120 cycles (<= 5.0 us @ 24 MHz)
+            //  - Zero deadlock / stall-freedom
+            //  - Beam capacity <= BEAM_K (4) & valid state IDs < 128
+            assert(
+                (f_busy_cycles <= 16'd120) &&
+                (stall_error_cnt == 16'd0) &&
+                (f_beam_cnt <= BEAM_K[2:0]) &&
+                (!beam_valid[0] || (beam_state[0] < 8'd128)) &&
+                (!beam_valid[1] || (beam_state[1] < 8'd128)) &&
+                (!beam_valid[2] || (beam_state[2] < 8'd128)) &&
+                (!beam_valid[3] || (beam_state[3] < 8'd128))
+            );
         end
     end
 

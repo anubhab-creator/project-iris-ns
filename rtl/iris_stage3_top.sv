@@ -105,9 +105,11 @@ module iris_stage3_top #(
 
     always @(posedge clk) begin
         if (f_past_valid && rst_n) begin
-            assert(ring_fill_count <= 8'd128);
-            assert(stall_error_cnt == 16'd0);
-            assert(f_busy_cycles <= 16'd120);
+            assert(
+                (ring_fill_count <= 8'd128) &&
+                (stall_error_cnt == 16'd0) &&
+                (f_busy_cycles <= 16'd120)
+            );
         end
     end
 
