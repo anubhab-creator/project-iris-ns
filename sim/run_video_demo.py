@@ -413,7 +413,7 @@ def main() -> int:
     print("=== Project IRIS-NS (Charter v2.2) — Phase 1C Video-to-DVS Demo ===")
     print(f"Input video          : {in_video} ({rgb_frames.shape[0]} frames @ {float(ev['fps']):.1f} FPS)")
     print(f"Events emitted       : {res.raw_events:,} (C_th={args.c_th})")
-    print(f"Tier 1 wakeup duty   : {res.wakeup_duty_cycle * 100:.1f}%")
+    print(f"Tier 1 wakeup duty   : {res.wakeup_duty_cycle * 100:.1f}% (FOE bg active: {res.foe_active_duty * 100:.1f}%)")
     print(f"WFST syntax stalls   : {res.wfst_stalls}")
     print(f"Pure SNN hazard frm  : {res.snn_hazard_frames} / {res.t_s.size}")
     print(f"IRIS-NS hazard frm   : {res.iris_hazard_frames} / {res.t_s.size}")

@@ -143,6 +143,57 @@ def _compute_radial_divergence(
     return np.where(interior, div_half, 0.0)
 
 
+def estimate_bilateral_foe_bg(
+    vx_comp: np.ndarray,
+    div_half: np.ndarray,
+    active_mask: np.ndarray,
+    v_ego_min_px_s: float = 15.0,
+    min_border_cells: int = 3,
+    min_border_div: float = 0.25,
+    quantile: float = 0.90,
+) -> float:
+    """Estimate background Focus-of-Expansion (FOE) half-divergence from forward ego-translation.
+
+    Inspects the left outer border (``cols 0..2, rows 2..13``) and right outer
+    border (``cols 13..15, rows 2..13``) of the ``16x16`` compensated flow grid.
+    Returns ``0.0`` unless BOTH borders simultaneously exhibit coherent outward
+    radial velocity (``median(vx_left) < -v_ego_min`` and
+    ``median(vx_right) > +v_ego_min``) AND positive peripheral half-divergence,
+    preventing attenuation of stationary/rotating cameras or single-sided hazards.
+    """
+    left_m = active_mask[2:14, 0:3]
+    right_m = active_mask[2:14, 13:16]
+    if int(np.sum(left_m)) < min_border_cells or int(np.sum(right_m)) < min_border_cells:
+        return 0.0
+
+    vx_left_med = float(np.median(vx_comp[2:14, 0:3][left_m]))
+    vx_right_med = float(np.median(vx_comp[2:14, 13:16][right_m]))
+    if vx_left_med >= -v_ego_min_px_s or vx_right_med <= v_ego_min_px_s:
+        return 0.0
+
+    left_d = div_half[2:14, 0:3][left_m]
+    right_d = div_half[2:14, 13:16][right_m]
+    left_pos = left_d[left_d > 0.0]
+    right_pos = right_d[right_d > 0.0]
+    if left_pos.size == 0 or right_pos.size == 0:
+        return 0.0
+
+    q_left = float(np.quantile(left_pos, quantile))
+    q_right = float(np.quantile(right_pos, quantile))
+    if q_left < min_border_div or q_right < min_border_div:
+        return 0.0
+
+    # Pool positive left, right, and bottom road-plane border cells (rows 13..15)
+    bot_m = active_mask[13:16, :]
+    bot_pos = div_half[13:16, :][bot_m]
+    bot_pos = bot_pos[bot_pos > 0.0]
+    if bot_pos.size > 0:
+        pool = np.concatenate([left_pos, right_pos, bot_pos])
+    else:
+        pool = np.concatenate([left_pos, right_pos])
+    return float(np.quantile(pool, quantile))
+
+
 def _estimate_local_flow_from_sae(
     ev_x: np.ndarray,
     ev_y: np.ndarray,

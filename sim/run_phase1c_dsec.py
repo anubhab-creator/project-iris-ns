@@ -60,6 +60,7 @@ from sim.tier1_divergence import (
     _compute_radial_divergence,
     _estimate_local_flow_from_sae,
     _median_grid_3x3,
+    estimate_bilateral_foe_bg,
 )
 from sim.vft_encoder import VftConfig, VftEncoder
 from sim.wfst_parser import WfstParser
@@ -99,6 +100,8 @@ class Phase1cResult:
     div_maps: np.ndarray | None = None
     beam_costs: np.ndarray | None = None
     beam_states: np.ndarray | None = None
+    foe_bg_trace: np.ndarray | None = None
+    foe_active_duty: float = 0.0
 
 
 def _train_pure_snn_for_eval() -> PureSnnBaseline:
@@ -164,6 +167,8 @@ def evaluate_dsec_sequence(
     div_maps_buf = np.zeros((k, IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32) if record_debug_maps else None
     beam_costs_buf = np.zeros(k, dtype=np.int32) if record_debug_maps else None
     beam_states_buf = np.zeros(k, dtype=np.int32) if record_debug_maps else None
+    foe_bg_trace = np.zeros(k, dtype=np.float64)
+    foe_bg_ema = 0.0
 
     ev_idx = 0
     n_ev = t_ev_s.size
@@ -303,8 +308,21 @@ def evaluate_dsec_sequence(
         h_ema = (1.0 - a) * h_ema + a * h_inst
         v_ema = (1.0 - a) * v_ema + a * v_inst
 
-        # Top-k coherent core cells (matches Phase 0 Tier 1 unbiased slope pooling)
-        pos_div = div_ema[active_mask & (div_ema > 0.0)]
+        # Bilateral peripheral FOE forward-translation background subtraction
+        foe_bg_inst = estimate_bilateral_foe_bg(vx_ema, div_ema, active_mask)
+        if foe_bg_inst > 0.0:
+            foe_bg_ema = (1.0 - a) * foe_bg_ema + a * foe_bg_inst
+        else:
+            # Decay smoothly toward 0 when bilateral forward translation ceases
+            foe_bg_ema = (1.0 - a) * foe_bg_ema
+            if foe_bg_ema < 0.02:
+                foe_bg_ema = 0.0
+        foe_bg_trace[i] = foe_bg_ema
+
+        div_excess = np.maximum(0.0, div_ema - foe_bg_ema)
+
+        # Top-k coherent core cells on excess divergence (matches Phase 0 pooling)
+        pos_div = div_excess[active_mask & (div_excess > 0.0)]
         if pos_div.size >= 4:
             k_top = min(6, pos_div.size)
             pk = float(np.mean(np.partition(pos_div, -k_top)[-k_top:]))
@@ -313,11 +331,14 @@ def evaluate_dsec_sequence(
         div_peak[i] = pk
         if t_now >= 0.030 and pk >= tau_div:
             wakeup[i] = True
-            ttc_est_ms[i] = int(np.clip(round(1000.0 / max(pk, 1e-6)), IRIS_TTC_MIN_MS, IRIS_TTC_MAX_MS))
+            # Local object TTC uses unsubtracted half-divergence at validated peak
+            pk_y, pk_x = np.unravel_index(int(np.argmax(div_excess)), div_excess.shape)
+            local_div_ttc = max(float(div_ema[pk_y, pk_x]), pk)
+            ttc_est_ms[i] = int(np.clip(round(1000.0 / max(local_div_ttc, 1e-6)), IRIS_TTC_MIN_MS, IRIS_TTC_MAX_MS))
 
         obs = Stage1GridObs(
             t_s=float(t_now),
-            div_map=div_ema.astype(np.float32),
+            div_map=div_excess.astype(np.float32),
             vx_comp=vx_ema.astype(np.float32),
             vy_comp=vy_ema.astype(np.float32),
             sae_act=sae_act.astype(np.float32),
@@ -347,7 +368,7 @@ def evaluate_dsec_sequence(
                 code = 4
         iris_codes.append(code)
         if record_debug_maps and div_maps_buf is not None and beam_costs_buf is not None and beam_states_buf is not None:
-            div_maps_buf[i] = div_ema.astype(np.float32)
+            div_maps_buf[i] = div_excess.astype(np.float32)
             if wfst._beam:
                 top_h = min(wfst._beam, key=lambda h: h.cost)
                 beam_costs_buf[i] = int(top_h.cost)
@@ -392,6 +413,8 @@ def evaluate_dsec_sequence(
         div_maps=div_maps_buf,
         beam_costs=beam_costs_buf,
         beam_states=beam_states_buf,
+        foe_bg_trace=foe_bg_trace,
+        foe_active_duty=float(np.mean(foe_bg_trace > 0.0)) if foe_bg_trace.size else 0.0,
     )
 
 

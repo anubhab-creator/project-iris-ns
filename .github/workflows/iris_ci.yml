@@ -60,8 +60,8 @@ jobs:
               sys.exit(1)
           if failures != 0 or errors != 0:
               sys.exit(1)
-          if tests < 23:
-              print(f"ERROR: Expected at least 23 executed tests, got {tests}", file=sys.stderr)
+          if tests < 24:
+              print(f"ERROR: Expected at least 24 executed tests, got {tests}", file=sys.stderr)
               sys.exit(1)
           EOF
 

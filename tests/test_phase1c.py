@@ -17,6 +17,7 @@ from sim.dsec_loader import (
 )
 from sim.event_gen import FOCAL_LENGTH_PX, pinhole_rotational_flow
 from sim.run_phase1c_dsec import evaluate_dsec_sequence
+from sim.tier1_divergence import estimate_bilateral_foe_bg
 
 
 def test_dsec_640x480_to_320x320_binning_and_polarity() -> None:
@@ -91,3 +92,33 @@ def test_synthetic_dsec_roundtrip_and_end_to_end_pipeline(tmp_path: Path) -> Non
     assert res.t_s.size >= 40
     assert 0.0 <= res.wakeup_duty_cycle <= 1.0
     assert len(res.iris_pred_codes) == res.t_s.size
+
+
+def test_bilateral_foe_background_subtraction() -> None:
+    xs = (np.arange(16, dtype=np.float64) + 0.5) * 20.0
+    ys = (np.arange(16, dtype=np.float64) + 0.5) * 20.0
+    gx, gy = np.meshgrid(xs, ys)
+    active = np.ones((16, 16), dtype=bool)
+
+    # 1. Pure bilateral forward ego-translation radial outflow (div_half = 1.4 s^-1)
+    div_true = 1.4
+    vx_fwd = (gx - 160.0) * div_true
+    div_fwd = np.full((16, 16), div_true, dtype=np.float64)
+    foe_bg = estimate_bilateral_foe_bg(vx_fwd, div_fwd, active)
+    assert foe_bg > 1.0
+    div_excess = np.maximum(0.0, div_fwd - foe_bg)
+    assert float(np.max(div_excess)) < 0.25
+
+    # 2. Single-sided peripheral looming hazard (right side only) -> MUST NOT erase threat
+    vx_one = np.zeros((16, 16), dtype=np.float64)
+    div_one = np.zeros((16, 16), dtype=np.float64)
+    vx_one[4:12, 11:16] = 85.0
+    div_one[4:12, 11:16] = 2.0
+    active_one = np.zeros((16, 16), dtype=bool)
+    active_one[4:12, 11:16] = True
+    assert estimate_bilateral_foe_bg(vx_one, div_one, active_one) == 0.0
+
+    # 3. Pure camera yaw rotation (both borders move in same direction) -> div_foe_bg == 0.0
+    vx_yaw = np.full((16, 16), 90.0, dtype=np.float64)
+    div_yaw = np.full((16, 16), 1.0, dtype=np.float64)
+    assert estimate_bilateral_foe_bg(vx_yaw, div_yaw, active) == 0.0

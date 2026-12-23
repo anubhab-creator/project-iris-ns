@@ -129,6 +129,43 @@ def frames_to_events(
     }
 
 
+def _upsample_frames_optical_flow(gray_stack: np.ndarray, subframes: int) -> np.ndarray:
+    """Temporally upsample grayscale frames via Farneback optical-flow warping (v2e-style).
+
+    Eliminates 40–80 ms frame-jump artifacts so DVS contrast edges sweep smoothly
+    across pixels and produce physically faithful ON/OFF event trails.
+    """
+    if subframes <= 1 or gray_stack.shape[0] < 2:
+        return gray_stack
+    n_f, h, w = gray_stack.shape
+    out = np.empty(((n_f - 1) * subframes + 1, h, w), dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    pos = 0
+    for k in range(n_f - 1):
+        f0 = gray_stack[k]
+        f1 = gray_stack[k + 1]
+        u0 = (np.clip(f0, 0.0, 1.0) * 255.0).astype(np.uint8)
+        u1 = (np.clip(f1, 0.0, 1.0) * 255.0).astype(np.uint8)
+        # Compute flow at half-res (160x160) for speed, then scale vectors back
+        s0 = cv2.resize(u0, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        s1 = cv2.resize(u1, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        fl_s = cv2.calcOpticalFlowFarneback(s0, s1, None, 0.5, 2, 13, 2, 5, 1.1, 0)
+        flow = cv2.resize(fl_s, (w, h), interpolation=cv2.INTER_LINEAR) * 2.0
+        out[pos] = f0
+        pos += 1
+        for s in range(1, subframes):
+            alpha = float(s) / float(subframes)
+            # Bidirectional warp blend prevents disocclusion tearing
+            w0 = cv2.remap(f0, xx - alpha * flow[:, :, 0], yy - alpha * flow[:, :, 1],
+                           interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            w1 = cv2.remap(f1, xx + (1.0 - alpha) * flow[:, :, 0], yy + (1.0 - alpha) * flow[:, :, 1],
+                           interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            out[pos] = (1.0 - alpha) * w0 + alpha * w1
+            pos += 1
+    out[pos] = gray_stack[-1]
+    return out
+
+
 def video_to_events(
     video_path: str | Path,
     start_sec: float = 0.0,
@@ -139,6 +176,7 @@ def video_to_events(
     size: int = IRIS_SENSOR_W,
     max_crossings: int = 6,
     return_rgb_frames: bool = False,
+    flow_interp_subframes: int = 4,
 ) -> dict[str, np.ndarray | float | int]:
     """Read an ``.mp4`` / ``.avi`` video and emulate a ``320x320`` asynchronous DVS stream."""
     if cv2 is None:
@@ -182,14 +220,22 @@ def video_to_events(
         raise RuntimeError(f"Video slice yielded fewer than 2 frames: {path}")
 
     gray_stack = np.stack(gray_list, axis=0)
+    eff_fps = fps
+    if flow_interp_subframes > 1:
+        gray_stack = _upsample_frames_optical_flow(gray_stack, flow_interp_subframes)
+        eff_fps = fps * float(flow_interp_subframes)
+
     out = frames_to_events(
         gray_stack,
-        fps=fps,
+        fps=eff_fps,
         c_th=c_th,
         eps=eps,
         refractory_us=refractory_us,
         max_crossings=max_crossings,
     )
+    # Report original video FPS for downstream annotated MP4 frame matching
+    out["fps"] = float(fps)
+    out["frame_count"] = int(len(gray_list))
     out["start_sec"] = float(start_sec)
     if return_rgb_frames:
         out["rgb_frames"] = np.stack(rgb_list, axis=0)
