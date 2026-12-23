@@ -13,15 +13,15 @@ BUILD_FORMAL = REPO_ROOT / "build" / "formal"
 
 
 def _run_or_check_sby(name: str, tasks: tuple[str, ...]) -> None:
+    # Reuse PASS markers created by the preceding CI formal step to avoid 2x runtime
+    if all((BUILD_FORMAL / f"{name}_{t}" / "PASS").exists() for t in tasks):
+        return
+
     if shutil.which("sby") is None:
         pytest.skip("SymbiYosys (sby) not installed in this environment")
 
     sby_file = FORMAL_DIR / f"{name}.sby"
     assert sby_file.exists(), f"Missing SBY spec: {sby_file}"
-
-    # Reuse PASS markers created by the preceding CI formal step to avoid 2x runtime
-    if all((BUILD_FORMAL / f"{name}_{t}" / "PASS").exists() for t in tasks):
-        return
 
     BUILD_FORMAL.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(

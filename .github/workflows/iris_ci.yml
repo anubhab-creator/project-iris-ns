@@ -29,22 +29,29 @@ jobs:
             tar -xzf /tmp/oss-cad-suite.tgz -C "$HOME/oss-cad-suite-extract"
             echo "$HOME/oss-cad-suite-extract/oss-cad-suite/bin" >> "$GITHUB_PATH"
           fi
-          git clone --depth 1 https://github.com/YosysHQ/sby.git /tmp/sby
-          sudo make -C /tmp/sby install
-          which yosys-smtbmc
-          z3 --version
+          # Install OSS CAD Suite in isolated path for fast formal solvers (sby/btormc/z3)
+          # without altering apt yosys/nextpnr-ice40/icetime timing closure.
+          if [ ! -d "$HOME/oss-cad-formal/oss-cad-suite/bin" ]; then
+            curl -fsSL -o /tmp/oss-cad-formal.tgz \
+              https://github.com/YosysHQ/oss-cad-suite-build/releases/latest/download/oss-cad-suite-linux-x64.tgz
+            mkdir -p "$HOME/oss-cad-formal"
+            tar -xzf /tmp/oss-cad-formal.tgz -C "$HOME/oss-cad-formal"
+            rm -f /tmp/oss-cad-formal.tgz
+          fi
+          PATH="$HOME/oss-cad-formal/oss-cad-suite/bin:$PATH" sby --version
+          PATH="$HOME/oss-cad-formal/oss-cad-suite/bin:$PATH" which btormc z3
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy matplotlib pytest opencv-python-headless click
-          sby --version
+          pip install numpy matplotlib pytest opencv-python-headless
 
       - name: Export RTL ROMs and golden vectors
         run: python sim/export_rtl_vectors.py
 
-      - name: Formal Verification (SymbiYosys + Z3)
+      - name: Formal Verification (SymbiYosys + Z3 / btormc)
         run: |
+          export PATH="$HOME/oss-cad-formal/oss-cad-suite/bin:$PATH"
           mkdir -p build/formal
           timeout 60 sby -f --prefix build/formal/token_ring_buf rtl/formal/token_ring_buf.sby
           timeout 240 sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
@@ -55,11 +62,11 @@ jobs:
 
           rows = [
               ("`token_ring_buf`", "`prove` (D=128 k-ind, Z3) + `cover` (D=8, d=16, Z3)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf"),
-              ("`wfst_parser`", "`bmc` (d=120, ABC/BMC3) + `cover` (d=45, Z3)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
-              ("`iris_stage3_top`", "`bmc` (d=120, ABC/BMC3) + `cover` (d=50, Z3)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
+              ("`wfst_parser`", "`bmc` (d=120, btormc) + `cover` (d=45, Z3)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
+              ("`iris_stage3_top`", "`bmc` (d=120, btormc) + `cover` (d=50, Z3)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
           ]
           lines = [
-              "### Formal Verification (`SymbiYosys + Z3 / ABC BMC3`)",
+              "### Formal Verification (`SymbiYosys + Z3 / btormc`)",
               "",
               "| Target | Mode | Proven Bounds / Properties | Status |",
               "|---|---|---|---|",
