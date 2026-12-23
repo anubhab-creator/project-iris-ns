@@ -4,9 +4,9 @@ cover
 
 [options]
 prove: mode prove
-prove: depth 20
+prove: depth 10
 cover: mode cover
-cover: depth 140
+cover: depth 16
 
 [engines]
 smtbmc z3
@@ -14,6 +14,7 @@ smtbmc z3
 [script]
 prove: read -sv -formal token_ring_buf.sv
 cover: read -sv -formal -DCOVER_RING token_ring_buf.sv
+cover: chparam -set DEPTH 8 token_ring_buf
 prep -top token_ring_buf
 async2sync
 

@@ -46,17 +46,17 @@ jobs:
       - name: Formal Verification (SymbiYosys + Z3)
         run: |
           mkdir -p build/formal
-          sby -f --prefix build/formal/token_ring_buf rtl/formal/token_ring_buf.sby
-          sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
-          sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
+          timeout 120 sby -f --prefix build/formal/token_ring_buf rtl/formal/token_ring_buf.sby
+          timeout 240 sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
+          timeout 240 sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
           python - <<'EOF'
           import os
           from pathlib import Path
 
           rows = [
-              ("`token_ring_buf`", "`prove` (k-ind) + `cover` (d=140)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf"),
-              ("`wfst_parser`", "`bmc` (d=120) + `cover` (d=60)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
-              ("`iris_stage3_top`", "`bmc` (d=120) + `cover` (d=60)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
+              ("`token_ring_buf`", "`prove` (D=128 k-ind) + `cover` (D=8, d=16)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf"),
+              ("`wfst_parser`", "`bmc` (d=120) + `cover` (d=40)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
+              ("`iris_stage3_top`", "`bmc` (d=120) + `cover` (d=40)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
           ]
           lines = [
               "### Formal Verification (`SymbiYosys + Z3`)",

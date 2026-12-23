@@ -117,7 +117,7 @@ module token_ring_buf #(
             assert(fill_count <= DEPTH[ADDR_WIDTH:0]);
             assert(rd_valid == (fill_count != '0));
             if (fill_count < DEPTH[ADDR_WIDTH:0]) begin
-                assert(((wr_ptr - rd_ptr) & 7'h7F) == fill_count[ADDR_WIDTH-1:0]);
+                assert(((wr_ptr - rd_ptr) & {ADDR_WIDTH{1'b1}}) == fill_count[ADDR_WIDTH-1:0]);
             end
             if ((fill_count == '0) || (fill_count == DEPTH[ADDR_WIDTH:0])) begin
                 assert(wr_ptr == rd_ptr);
