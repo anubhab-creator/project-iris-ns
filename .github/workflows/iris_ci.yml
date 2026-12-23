@@ -20,7 +20,7 @@ jobs:
       - name: Install system toolchain (gcc, iverilog, yosys, z3, nextpnr-ice40, fpga-icestorm)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc iverilog yosys z3
+          sudo apt-get install -y --no-install-recommends gcc iverilog yosys z3 python3-click
           if ! sudo apt-get install -y --no-install-recommends nextpnr-ice40 fpga-icestorm fpga-icestorm-chipdb; then
             echo "apt packages unavailable; falling back to OSS CAD Suite"
             curl -fsSL -o /tmp/oss-cad-suite.tgz \
