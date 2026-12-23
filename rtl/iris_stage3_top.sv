@@ -112,8 +112,12 @@ module iris_stage3_top #(
     end
 
 `ifdef COVER_TOP
+    // Legal witness scenario for fast non-vacuity cover (BMC remains 100% unconstrained)
     always @(posedge clk) begin
         if (f_past_valid && rst_n) begin
+            assume(sym_valid);
+            assume(sym_byte == 8'h0C); // symbol_id=3 (CROSSING_FAST), conf=0
+            assume(tok_rd_ready);
             cover(tok_rd_valid && tok_rd_ready);
         end
     end

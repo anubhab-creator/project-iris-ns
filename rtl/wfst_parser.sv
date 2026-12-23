@@ -636,8 +636,11 @@ module wfst_parser #(
     end
 
 `ifdef COVER_WFST
+    // Legal witness scenario for fast non-vacuity cover (BMC remains 100% unconstrained)
     always @(posedge clk) begin
         if (f_past_valid && rst_n) begin
+            assume(sym_valid);
+            assume(sym_byte == 8'h0C); // symbol_id=3 (CROSSING_FAST), conf=0
             cover(tok_valid);
         end
     end
