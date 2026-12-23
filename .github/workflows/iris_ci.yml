@@ -46,7 +46,7 @@ jobs:
       - name: Formal Verification (SymbiYosys + Z3)
         run: |
           mkdir -p build/formal
-          timeout 120 sby -f --prefix build/formal/token_ring_buf rtl/formal/token_ring_buf.sby
+          timeout 60 sby -f --prefix build/formal/token_ring_buf rtl/formal/token_ring_buf.sby
           timeout 240 sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
           timeout 240 sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
           python - <<'EOF'
