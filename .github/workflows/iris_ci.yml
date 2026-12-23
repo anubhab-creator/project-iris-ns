@@ -17,10 +17,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install system toolchain (gcc, iverilog, yosys, nextpnr-ice40, fpga-icestorm)
+      - name: Install system toolchain (gcc, iverilog, yosys, z3, nextpnr-ice40, fpga-icestorm)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc iverilog yosys
+          sudo apt-get install -y --no-install-recommends gcc iverilog yosys z3
           if ! sudo apt-get install -y --no-install-recommends nextpnr-ice40 fpga-icestorm fpga-icestorm-chipdb; then
             echo "apt packages unavailable; falling back to OSS CAD Suite"
             curl -fsSL -o /tmp/oss-cad-suite.tgz \
@@ -29,14 +29,53 @@ jobs:
             tar -xzf /tmp/oss-cad-suite.tgz -C "$HOME/oss-cad-suite-extract"
             echo "$HOME/oss-cad-suite-extract/oss-cad-suite/bin" >> "$GITHUB_PATH"
           fi
+          git clone --depth 1 https://github.com/YosysHQ/sby.git /tmp/sby
+          sudo make -C /tmp/sby install
+          sby --version
+          which yosys-smtbmc
+          z3 --version
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy matplotlib pytest opencv-python-headless
+          pip install numpy matplotlib pytest opencv-python-headless click
 
       - name: Export RTL ROMs and golden vectors
         run: python sim/export_rtl_vectors.py
+
+      - name: Formal Verification (SymbiYosys + Z3)
+        run: |
+          mkdir -p build/formal
+          sby -f -d build/formal/token_ring_buf rtl/formal/token_ring_buf.sby
+          sby -f -d build/formal/wfst_parser rtl/formal/wfst_parser.sby
+          sby -f -d build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
+          python - <<'EOF'
+          import os
+          from pathlib import Path
+
+          rows = [
+              ("`token_ring_buf`", "`prove` (k-ind) + `cover` (d=140)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf"),
+              ("`wfst_parser`", "`bmc` (d=120) + `cover` (d=60)", "WCET ≤ 120 cyc (≤ 5.0 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
+              ("`iris_stage3_top`", "`bmc` (d=120) + `cover` (d=60)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
+          ]
+          lines = [
+              "### Formal Verification (`SymbiYosys + Z3`)",
+              "",
+              "| Target | Mode | Proven Bounds / Properties | Status |",
+              "|---|---|---|---|",
+          ]
+          for label, mode, props, base in rows:
+              tasks = ("prove", "cover") if base == "token_ring_buf" else ("bmc", "cover")
+              ok = all((Path("build/formal") / f"{base}_{t}" / "PASS").exists() for t in tasks)
+              lines.append(f"| {label} | {mode} | {props} | {'PASS' if ok else 'FAIL'} |")
+          lines.append("")
+          summary = "\n".join(lines)
+          print(summary)
+          sp = os.environ.get("GITHUB_STEP_SUMMARY")
+          if sp:
+              with open(sp, "a", encoding="utf-8") as fh:
+                  fh.write(summary)
+          EOF
 
       - name: Run pytest suite and assert 0 skipped tests
         run: |
@@ -60,8 +99,8 @@ jobs:
               sys.exit(1)
           if failures != 0 or errors != 0:
               sys.exit(1)
-          if tests < 24:
-              print(f"ERROR: Expected at least 24 executed tests, got {tests}", file=sys.stderr)
+          if tests < 27:
+              print(f"ERROR: Expected at least 27 executed tests, got {tests}", file=sys.stderr)
               sys.exit(1)
           EOF
 

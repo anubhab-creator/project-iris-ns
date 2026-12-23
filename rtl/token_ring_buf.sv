@@ -97,6 +97,46 @@ module token_ring_buf #(
         end
     end
 
+`ifdef FORMAL
+    reg f_past_valid = 1'b0;
+    always @(posedge clk) begin
+        f_past_valid <= 1'b1;
+    end
+
+    initial assume(!rst_n);
+
+`ifdef COVER_RING
+    always @(posedge clk) begin
+        if (f_past_valid) assume(rst_n);
+    end
+`endif
+
+    // 1-inductive structural invariants (hold across all states & transitions)
+    always @(posedge clk) begin
+        if (rst_n) begin
+            assert(fill_count <= DEPTH[ADDR_WIDTH:0]);
+            assert(rd_valid == (fill_count != '0));
+            if (fill_count < DEPTH[ADDR_WIDTH:0]) begin
+                assert(((wr_ptr - rd_ptr) & 7'h7F) == fill_count[ADDR_WIDTH-1:0]);
+            end
+            if ((fill_count == '0) || (fill_count == DEPTH[ADDR_WIDTH:0])) begin
+                assert(wr_ptr == rd_ptr);
+            end
+        end
+    end
+
+`ifdef COVER_RING
+    // Non-vacuity cover checks
+    always @(posedge clk) begin
+        if (f_past_valid && rst_n) begin
+            cover(wr_valid && rd_valid && rd_ready);              // simultaneous read + write
+            cover(do_overwrite);                                  // full-buffer overwrite-oldest
+            cover(bypass_en && rd_valid && (fill_count == 'd1));  // empty-to-nonempty bypass
+        end
+    end
+`endif
+`endif
+
 endmodule : token_ring_buf
 
 `endif // IRIS_TOKEN_RING_BUF_SV

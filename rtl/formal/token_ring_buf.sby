@@ -1,0 +1,21 @@
+[tasks]
+prove
+cover
+
+[options]
+prove: mode prove
+prove: depth 20
+cover: mode cover
+cover: depth 140
+
+[engines]
+smtbmc z3
+
+[script]
+prove: read -sv -formal token_ring_buf.sv
+cover: read -sv -formal -DCOVER_RING token_ring_buf.sv
+prep -top token_ring_buf
+async2sync
+
+[files]
+../token_ring_buf.sv

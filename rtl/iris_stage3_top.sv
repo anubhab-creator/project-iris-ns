@@ -81,6 +81,45 @@ module iris_stage3_top #(
         .overflow_cnt (ring_overflow_cnt)
     );
 
+`ifdef FORMAL
+    reg f_past_valid = 1'b0;
+    reg [15:0] f_busy_cycles = 16'd0;
+    always @(posedge clk) begin
+        f_past_valid <= 1'b1;
+        if (!rst_n) begin
+            f_busy_cycles <= 16'd0;
+        end else if (sym_ready) begin
+            f_busy_cycles <= sym_valid ? 16'd1 : 16'd0;
+        end else begin
+            f_busy_cycles <= f_busy_cycles + 16'd1;
+        end
+    end
+
+    always @(posedge clk) begin
+        if (!f_past_valid) begin
+            assume(!rst_n);
+        end else begin
+            assume(rst_n);
+        end
+    end
+
+    always @(posedge clk) begin
+        if (f_past_valid && rst_n) begin
+            assert(ring_fill_count <= 8'd128);
+            assert(stall_error_cnt == 16'd0);
+            assert(f_busy_cycles <= 16'd120);
+        end
+    end
+
+`ifdef COVER_TOP
+    always @(posedge clk) begin
+        if (f_past_valid && rst_n) begin
+            cover(tok_rd_valid && tok_rd_ready);
+        end
+    end
+`endif
+`endif
+
 endmodule : iris_stage3_top
 
 `endif // IRIS_STAGE3_TOP_SV

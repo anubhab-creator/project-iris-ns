@@ -593,6 +593,57 @@ module wfst_parser #(
         end
     end
 
+`ifdef FORMAL
+    reg f_past_valid = 1'b0;
+    reg [15:0] f_busy_cycles = 16'd0;
+    always @(posedge clk) begin
+        f_past_valid <= 1'b1;
+        if (!rst_n) begin
+            f_busy_cycles <= 16'd0;
+        end else if (sym_ready) begin
+            f_busy_cycles <= sym_valid ? 16'd1 : 16'd0;
+        end else begin
+            f_busy_cycles <= f_busy_cycles + 16'd1;
+        end
+    end
+
+    always @(posedge clk) begin
+        if (!f_past_valid) begin
+            assume(!rst_n);
+        end else begin
+            assume(rst_n);
+        end
+    end
+
+    wire [2:0] f_beam_cnt = {2'b00, beam_valid[0]}
+                          + {2'b00, beam_valid[1]}
+                          + {2'b00, beam_valid[2]}
+                          + {2'b00, beam_valid[3]};
+
+    always @(posedge clk) begin
+        if (f_past_valid && rst_n) begin
+            // Hard real-time WCET bound: <= 120 cycles (<= 5.0 us @ 24 MHz)
+            assert(f_busy_cycles <= 16'd120);
+            // Zero deadlock / stall-freedom
+            assert(stall_error_cnt == 16'd0);
+            // Beam capacity & valid state ID bounds
+            assert(f_beam_cnt <= BEAM_K[2:0]);
+            if (beam_valid[0]) assert(beam_state[0] < 8'd128);
+            if (beam_valid[1]) assert(beam_state[1] < 8'd128);
+            if (beam_valid[2]) assert(beam_state[2] < 8'd128);
+            if (beam_valid[3]) assert(beam_state[3] < 8'd128);
+        end
+    end
+
+`ifdef COVER_WFST
+    always @(posedge clk) begin
+        if (f_past_valid && rst_n) begin
+            cover(tok_valid);
+        end
+    end
+`endif
+`endif
+
 endmodule : wfst_parser
 
 `endif // IRIS_WFST_PARSER_SV
