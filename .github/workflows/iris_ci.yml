@@ -32,9 +32,8 @@ jobs:
           # Install OSS CAD Suite in isolated path for fast formal solvers (sby/btormc/z3)
           # without altering apt yosys/nextpnr-ice40/icetime timing closure.
           if [ ! -d "$HOME/oss-cad-formal/oss-cad-suite/bin" ]; then
-            OSS_URL=$(curl -fsSL https://api.github.com/repos/YosysHQ/oss-cad-suite-build/releases/latest \
-              | python3 -c "import sys,json; print(next(a['browser_download_url'] for a in json.load(sys.stdin)['assets'] if 'linux-x64' in a['name']))")
-            curl -fsSL -o /tmp/oss-cad-formal.tgz "$OSS_URL"
+            curl -fsSL -o /tmp/oss-cad-formal.tgz \
+              https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-12-23/oss-cad-suite-linux-x64-20261223.tgz
             mkdir -p "$HOME/oss-cad-formal"
             tar -xzf /tmp/oss-cad-formal.tgz -C "$HOME/oss-cad-formal"
             rm -f /tmp/oss-cad-formal.tgz
