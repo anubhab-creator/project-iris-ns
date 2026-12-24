@@ -30,6 +30,11 @@ from enum import IntEnum
 import numpy as np
 
 from sim.event_gen import FOCAL_LENGTH_PX, PRINCIPAL_X, PRINCIPAL_Y, pinhole_rotational_flow
+from sim.tier1_divergence import (
+    _compute_radial_divergence,
+    _estimate_local_flow_from_sae,
+    _median_grid_3x3,
+)
 from sim.iris_types import (
     IRIS_GRID_H,
     IRIS_GRID_W,
@@ -135,7 +140,7 @@ def generate_relational_scenario(
     duration_s: float = 0.50,
     event_drop_rate: float | None = None,
     clutter_rate: float | None = None,
-    sim_dt_s: float = 0.005,
+    sim_dt_s: float = 0.002,
 ) -> RelationalStream:
     """Generate a randomized 320x320 relational scenario clip."""
     if scenario not in SCENARIO_NAMES:
@@ -169,7 +174,16 @@ def generate_relational_scenario(
     ev_t_chunks: list[np.ndarray] = []
     ev_p_chunks: list[np.ndarray] = []
 
-    def _emit_pts(px: np.ndarray, py: np.ndarray, t0: float, pol: int | np.ndarray = 1) -> None:
+    def _emit_pts(
+        px: np.ndarray,
+        py: np.ndarray,
+        t0: float,
+        pol: int | np.ndarray = 1,
+        vx: np.ndarray | None = None,
+        vy: np.ndarray | None = None,
+        prev_px: np.ndarray | None = None,
+        prev_py: np.ndarray | None = None,
+    ) -> None:
         if px.size == 0:
             return
         in_fov = (px >= 0.0) & (px < IRIS_SENSOR_W) & (py >= 0.0) & (py < IRIS_SENSOR_H)
@@ -177,18 +191,36 @@ def generate_relational_scenario(
             return
         pxi = px[in_fov].astype(np.uint16)
         pyi = py[in_fov].astype(np.uint16)
-        ts = ((t0 + rng.uniform(0.0, sim_dt_s, size=pxi.size)) * 1e6).astype(np.int64)
+        if vx is not None and vy is not None and prev_px is not None and prev_py is not None:
+            vxm = vx[in_fov]
+            vym = vy[in_fov]
+            spd = np.hypot(vxm, vym)
+            ox = px[in_fov] - vxm * sim_dt_s
+            oy = py[in_fov] - vym * sim_dt_s
+            dist = np.hypot(np.rint(px[in_fov]) - ox, np.rint(py[in_fov]) - oy)
+            frac = np.clip(dist / np.maximum(spd * sim_dt_s, 1e-6), 0.0, 1.0)
+            ts = np.clip(
+                np.rint((t0 + frac * sim_dt_s) * 1e6).astype(np.int64),
+                0,
+                int(round(duration_s * 1e6)),
+            )
+        else:
+            ts = ((t0 + rng.uniform(0.0, sim_dt_s, size=pxi.size)) * 1e6).astype(np.int64)
         ps = np.full(pxi.size, int(pol), dtype=np.int8) if np.isscalar(pol) else np.asarray(pol, dtype=np.int8)[in_fov]
         ev_x_chunks.append(pxi)
         ev_y_chunks.append(pyi)
         ev_t_chunks.append(ts)
         ev_p_chunks.append(ps)
 
-    # Background rotational clutter (always present)
-    n_bg = int(rng.integers(120, 175))
-    bg_x = rng.uniform(4.0, IRIS_SENSOR_W - 4.0, size=n_bg)
-    bg_y = rng.uniform(4.0, IRIS_SENSOR_H - 4.0, size=n_bg)
-    bg_pol = rng.choice(np.array([-1, 1], dtype=np.int8), size=n_bg)
+    # Background textured feature grid (stratified across 320x320 like Phase 0,
+    # avoiding random dot collisions while keeping per-seed jitter & density)
+    n_bg_axis = int(rng.integers(9, 12))
+    xs_g = np.linspace(12.0, IRIS_SENSOR_W - 12.0, n_bg_axis)
+    ys_g = np.linspace(12.0, IRIS_SENSOR_H - 12.0, n_bg_axis)
+    gxx, gyy = np.meshgrid(xs_g, ys_g)
+    bg_x = np.clip(gxx.ravel() + rng.uniform(-5.0, 5.0, size=gxx.size), 2.0, IRIS_SENSOR_W - 2.0)
+    bg_y = np.clip(gyy.ravel() + rng.uniform(-5.0, 5.0, size=gyy.size), 2.0, IRIS_SENSOR_H - 2.0)
+    bg_pol = rng.choice(np.array([-1, 1], dtype=np.int8), size=bg_x.size)
 
     # Scenario 1 & 2: Looming patch with randomized offset & size
     size_scale = float(rng.uniform(0.75, 1.25))
@@ -247,6 +279,27 @@ def generate_relational_scenario(
     cross_pol = rng.choice(np.array([-1, 1], dtype=np.int8), size=n_cross)
 
     n_steps = int(round(duration_s / sim_dt_s))
+    # Track last emitted integer pixel per feature for realistic trail events
+    bg_last_px = np.rint(bg_x).astype(np.int32)
+    bg_last_py = np.rint(bg_y).astype(np.int32)
+    hz_last_px = np.rint(hz_x).astype(np.int32)
+    hz_last_py = np.rint(hz_y).astype(np.int32)
+    bar_last_px = np.rint(bar_x).astype(np.int32)
+    bar_last_py = np.rint(bar_y).astype(np.int32)
+    door_lx = np.full_like(door_ys, door_cx - door_half_w)
+    door_rx = np.full_like(door_ys, door_cx + door_half_w)
+    door_ly = door_ys.copy()
+    door_ry = door_ys.copy()
+    dl_last_px = np.rint(door_lx).astype(np.int32)
+    dl_last_py = np.rint(door_ly).astype(np.int32)
+    dr_last_px = np.rint(door_rx).astype(np.int32)
+    dr_last_py = np.rint(door_ry).astype(np.int32)
+    cross_px = (cross_x0 + cross_dx).copy()
+    cross_py = (cross_y0 + cross_dy).copy()
+    cr_last_px = np.rint(cross_px).astype(np.int32)
+    cr_last_py = np.rint(cross_py).astype(np.int32)
+    cross_cx = cross_x0
+
     for step in range(n_steps):
         t0 = step * sim_dt_s
         t_mid = t0 + 0.5 * sim_dt_s
@@ -255,60 +308,167 @@ def generate_relational_scenario(
         wz_i = float(np.interp(t_mid, imu_t, wz))
         ttc_i = float(np.interp(t_mid, imu_t, gt_ttc))
 
-        # Background rotational clutter
+        # --- Background: true pinhole rotational flow v_rot(x, y) ---
         vx_b, vy_b = pinhole_rotational_flow(bg_x, bg_y, wx_i, wy_i, wz_i)
-        bg_x = np.mod(bg_x + vx_b * sim_dt_s, float(IRIS_SENSOR_W))
-        bg_y = np.mod(bg_y + vy_b * sim_dt_s, float(IRIS_SENSOR_H))
-        _emit_pts(bg_x, bg_y, t0, bg_pol)
+        bg_x += vx_b * sim_dt_s
+        bg_y += vy_b * sim_dt_s
+        oob_b = (bg_x < 0.0) | (bg_x >= IRIS_SENSOR_W) | (bg_y < 0.0) | (bg_y >= IRIS_SENSOR_H)
+        if np.any(oob_b):
+            bg_x[oob_b] = np.mod(bg_x[oob_b], float(IRIS_SENSOR_W))
+            bg_y[oob_b] = np.mod(bg_y[oob_b], float(IRIS_SENSOR_H))
+            bg_last_px[oob_b] = np.rint(bg_x[oob_b]).astype(np.int32)
+            bg_last_py[oob_b] = np.rint(bg_y[oob_b]).astype(np.int32)
+        px_b = np.clip(np.rint(bg_x).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+        py_b = np.clip(np.rint(bg_y).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+        moved_b = (px_b != bg_last_px) | (py_b != bg_last_py)
+        if scenario in ("LOOMING_IN_LANE", "OCCLUDED_BARRIER_SAFE"):
+            occl = np.hypot(px_b - hz_cx, py_b - hz_cy) < hz_r_respawn
+            moved_b &= ~occl
+        if np.any(moved_b):
+            _emit_pts(bg_x[moved_b], bg_y[moved_b], t0, bg_pol[moved_b], vx_b[moved_b], vy_b[moved_b], bg_last_px[moved_b], bg_last_py[moved_b])
+            bg_last_px[moved_b] = px_b[moved_b]
+            bg_last_py[moved_b] = py_b[moved_b]
 
         if scenario == "LOOMING_IN_LANE":
+            # Hazard features physically move at EXACT v_rot(x, y) + v_loom(x, y)
+            vx_rh, vy_rh = pinhole_rotational_flow(hz_x, hz_y, wx_i, wy_i, wz_i)
             vx_l = (hz_x - hz_cx) / ttc_i
             vy_l = (hz_y - hz_cy) / ttc_i
-            hz_x += vx_l * sim_dt_s
-            hz_y += vy_l * sim_dt_s
+            vxh = vx_rh + vx_l
+            vyh = vy_rh + vy_l
+            hz_x += vxh * sim_dt_s
+            hz_y += vyh * sim_dt_s
+            in_fov = (hz_x >= 0.0) & (hz_x < IRIS_SENSOR_W) & (hz_y >= 0.0) & (hz_y < IRIS_SENSOR_H)
+            px_h = np.clip(np.rint(hz_x).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+            py_h = np.clip(np.rint(hz_y).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+            moved_h = in_fov & ((px_h != hz_last_px) | (py_h != hz_last_py))
+            if np.any(moved_h):
+                _emit_pts(hz_x[moved_h], hz_y[moved_h], t0, hz_pol[moved_h], vxh[moved_h], vyh[moved_h], hz_last_px[moved_h], hz_last_py[moved_h])
+                hz_last_px[moved_h] = px_h[moved_h]
+                hz_last_py[moved_h] = py_h[moved_h]
             rad = np.hypot(hz_x - hz_cx, hz_y - hz_cy)
-            respawn = rad > hz_r_respawn
+            respawn = (~in_fov) | (rad > hz_r_respawn)
             if np.any(respawn):
                 a = rng.uniform(0.0, 2.0 * np.pi, size=int(np.sum(respawn)))
                 r = rng.uniform(hz_r_min, 0.58 * hz_r_max, size=a.size)
                 hz_x[respawn] = hz_cx + r * np.cos(a)
                 hz_y[respawn] = hz_cy + r * np.sin(a)
-            _emit_pts(hz_x, hz_y, t0, hz_pol)
+                hz_last_px[respawn] = np.rint(hz_x[respawn]).astype(np.int32)
+                hz_last_py[respawn] = np.rint(hz_y[respawn]).astype(np.int32)
 
         elif scenario == "OCCLUDED_BARRIER_SAFE":
+            # Hazard features move at EXACT v_rot(x, y) + v_loom(x, y)
+            vx_rh, vy_rh = pinhole_rotational_flow(hz_x, hz_y, wx_i, wy_i, wz_i)
             vx_l = (hz_x - hz_cx) / ttc_i
             vy_l = (hz_y - hz_cy) / ttc_i
-            hz_x += vx_l * sim_dt_s
-            hz_y += vy_l * sim_dt_s
+            vxh = vx_rh + vx_l
+            vyh = vy_rh + vy_l
+            hz_x += vxh * sim_dt_s
+            hz_y += vyh * sim_dt_s
+            in_fov = (hz_x >= 0.0) & (hz_x < IRIS_SENSOR_W) & (hz_y >= 0.0) & (hz_y < IRIS_SENSOR_H)
+            above_bar = in_fov & (hz_y < (bar_y0 - 0.5 * bar_thick))
+            px_h = np.clip(np.rint(hz_x).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+            py_h = np.clip(np.rint(hz_y).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+            moved_h = above_bar & ((px_h != hz_last_px) | (py_h != hz_last_py))
+            if np.any(moved_h):
+                _emit_pts(hz_x[moved_h], hz_y[moved_h], t0, hz_pol[moved_h], vxh[moved_h], vyh[moved_h], hz_last_px[moved_h], hz_last_py[moved_h])
+                hz_last_px[moved_h] = px_h[moved_h]
+                hz_last_py[moved_h] = py_h[moved_h]
             rad = np.hypot(hz_x - hz_cx, hz_y - hz_cy)
-            respawn = rad > hz_r_respawn
+            respawn = (~in_fov) | (rad > hz_r_respawn)
             if np.any(respawn):
                 a = rng.uniform(0.0, 2.0 * np.pi, size=int(np.sum(respawn)))
                 r = rng.uniform(hz_r_min, 0.58 * hz_r_max, size=a.size)
                 hz_x[respawn] = hz_cx + r * np.cos(a)
                 hz_y[respawn] = hz_cy + r * np.sin(a)
-            # Lower region occluded by the horizontal barrier
-            above_bar = hz_y < (bar_y0 - 0.5 * bar_thick)
-            _emit_pts(hz_x[above_bar], hz_y[above_bar], t0, hz_pol[above_bar])
-            # Static horizontal barrier (with randomized y, thickness, and gaps)
-            jx = bar_x + rng.uniform(-1.0, 1.0, size=bar_x.size)
-            jy = bar_y + rng.uniform(-0.8, 0.8, size=bar_y.size)
-            _emit_pts(jx, jy, t0, -1)
+                hz_last_px[respawn] = np.rint(hz_x[respawn]).astype(np.int32)
+                hz_last_py[respawn] = np.rint(hz_y[respawn]).astype(np.int32)
+
+            # World-static horizontal barrier rotates at EXACT v_rot(x, y) in camera frame
+            vx_rb, vy_rb = pinhole_rotational_flow(bar_x, bar_y, wx_i, wy_i, wz_i)
+            bar_x = bar_x + vx_rb * sim_dt_s
+            bar_y = bar_y + vy_rb * sim_dt_s
+            in_bar_x = (bar_x >= bar_x_lo) & (bar_x <= bar_x_hi) & (bar_y >= 0.0) & (bar_y < IRIS_SENSOR_H)
+            oob_bar = ~in_bar_x
+            if np.any(oob_bar):
+                bar_x[oob_bar] = rng.uniform(bar_x_lo, bar_x_hi, size=int(np.sum(oob_bar)))
+                bar_y[oob_bar] = bar_y0 + rng.uniform(-0.5 * bar_thick, 0.5 * bar_thick, size=int(np.sum(oob_bar)))
+                bar_last_px[oob_bar] = np.rint(bar_x[oob_bar]).astype(np.int32)
+                bar_last_py[oob_bar] = np.rint(bar_y[oob_bar]).astype(np.int32)
+            far_y = np.abs(bar_y - bar_y0) > max(12.0, bar_thick)
+            if np.any(far_y):
+                bar_y[far_y] = bar_y0 + rng.uniform(-0.5 * bar_thick, 0.5 * bar_thick, size=int(np.sum(far_y)))
+                bar_last_py[far_y] = np.rint(bar_y[far_y]).astype(np.int32)
+            px_br = np.clip(np.rint(bar_x).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+            py_br = np.clip(np.rint(bar_y).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+            moved_br = (px_br != bar_last_px) | (py_br != bar_last_py)
+            if np.any(moved_br):
+                _emit_pts(bar_x[moved_br], bar_y[moved_br], t0, -1, vx_rb[moved_br], vy_rb[moved_br], bar_last_px[moved_br], bar_last_py[moved_br])
+                bar_last_px[moved_br] = px_br[moved_br]
+                bar_last_py[moved_br] = py_br[moved_br]
 
         elif scenario == "BENIGN_DOORWAY_EXPANSION":
             door_half_w += (door_half_w * door_exp_rate) * sim_dt_s
             if door_half_w > 144.0:
                 door_half_w = float(rng.uniform(56.0, 96.0))
-            lx = np.full_like(door_ys, door_cx - door_half_w) + rng.uniform(-1.5, 1.5, size=n_door)
-            rx = np.full_like(door_ys, door_cx + door_half_w) + rng.uniform(-1.5, 1.5, size=n_door)
-            _emit_pts(lx, door_ys, t0, 1)
-            _emit_pts(rx, door_ys, t0, -1)
+            v_exp = door_half_w * door_exp_rate
+            vx_rl, vy_rl = pinhole_rotational_flow(door_lx, door_ly, wx_i, wy_i, wz_i)
+            vx_rr, vy_rr = pinhole_rotational_flow(door_rx, door_ry, wx_i, wy_i, wz_i)
+            vxl = vx_rl - v_exp
+            vxr = vx_rr + v_exp
+            door_lx += vxl * sim_dt_s
+            door_ly += vy_rl * sim_dt_s
+            door_rx += vxr * sim_dt_s
+            door_ry += vy_rr * sim_dt_s
+            in_l = (door_lx >= 0.0) & (door_lx < IRIS_SENSOR_W) & (door_ly >= 0.0) & (door_ly < IRIS_SENSOR_H)
+            in_r = (door_rx >= 0.0) & (door_rx < IRIS_SENSOR_W) & (door_ry >= 0.0) & (door_ry < IRIS_SENSOR_H)
+            px_l = np.clip(np.rint(door_lx).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+            py_l = np.clip(np.rint(door_ly).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+            px_r = np.clip(np.rint(door_rx).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+            py_r = np.clip(np.rint(door_ry).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+            mv_l = in_l & ((px_l != dl_last_px) | (py_l != dl_last_py))
+            mv_r = in_r & ((px_r != dr_last_px) | (py_r != dr_last_py))
+            if np.any(mv_l):
+                _emit_pts(door_lx[mv_l], door_ly[mv_l], t0, 1, vxl[mv_l], vy_rl[mv_l], dl_last_px[mv_l], dl_last_py[mv_l])
+                dl_last_px[mv_l] = px_l[mv_l]
+                dl_last_py[mv_l] = py_l[mv_l]
+            if np.any(mv_r):
+                _emit_pts(door_rx[mv_r], door_ry[mv_r], t0, -1, vxr[mv_r], vy_rr[mv_r], dr_last_px[mv_r], dr_last_py[mv_r])
+                dr_last_px[mv_r] = px_r[mv_r]
+                dr_last_py[mv_r] = py_r[mv_r]
+            bad_l = (door_lx < 2.0) | (door_lx > IRIS_SENSOR_W - 2.0) | (np.abs(door_lx - (door_cx - door_half_w)) > 10.0)
+            bad_r = (door_rx < 2.0) | (door_rx > IRIS_SENSOR_W - 2.0) | (np.abs(door_rx - (door_cx + door_half_w)) > 10.0)
+            if np.any(bad_l):
+                door_lx[bad_l] = (door_cx - door_half_w) + rng.uniform(-1.5, 1.5, size=int(np.sum(bad_l)))
+                door_ly[bad_l] = rng.uniform(door_top, door_bot, size=int(np.sum(bad_l)))
+                dl_last_px[bad_l] = np.rint(door_lx[bad_l]).astype(np.int32)
+                dl_last_py[bad_l] = np.rint(door_ly[bad_l]).astype(np.int32)
+            if np.any(bad_r):
+                door_rx[bad_r] = (door_cx + door_half_w) + rng.uniform(-1.5, 1.5, size=int(np.sum(bad_r)))
+                door_ry[bad_r] = rng.uniform(door_top, door_bot, size=int(np.sum(bad_r)))
+                dr_last_px[bad_r] = np.rint(door_rx[bad_r]).astype(np.int32)
+                dr_last_py[bad_r] = np.rint(door_ry[bad_r]).astype(np.int32)
 
         elif scenario == "CROSSING_PERIPHERAL":
-            cx_now = (cross_x0 + cross_speed * t_mid) % float(IRIS_SENSOR_W)
-            px_c = cx_now + cross_dx
-            py_c = cross_y0 + cross_dy
-            _emit_pts(px_c, py_c, t0, cross_pol)
+            vx_rc, vy_rc = pinhole_rotational_flow(cross_px, cross_py, wx_i, wy_i, wz_i)
+            vxc = vx_rc + cross_speed
+            cross_px += vxc * sim_dt_s
+            cross_py += vy_rc * sim_dt_s
+            oob_c = (cross_px < 0.0) | (cross_px >= IRIS_SENSOR_W)
+            if np.any(oob_c):
+                cross_px[oob_c] = np.mod(cross_px[oob_c], float(IRIS_SENSOR_W))
+                cr_last_px[oob_c] = np.rint(cross_px[oob_c]).astype(np.int32)
+            off_y = np.abs(cross_py - cross_y0) > max(20.0, 1.2 * cross_hh)
+            if np.any(off_y):
+                cross_py[off_y] = cross_y0 + rng.uniform(-cross_hh, cross_hh, size=int(np.sum(off_y)))
+                cr_last_py[off_y] = np.rint(cross_py[off_y]).astype(np.int32)
+            px_c = np.clip(np.rint(cross_px).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+            py_c = np.clip(np.rint(cross_py).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+            mv_c = (px_c != cr_last_px) | (py_c != cr_last_py)
+            if np.any(mv_c):
+                _emit_pts(cross_px[mv_c], cross_py[mv_c], t0, cross_pol[mv_c], vxc[mv_c], vy_rc[mv_c], cr_last_px[mv_c], cr_last_py[mv_c])
+                cr_last_px[mv_c] = px_c[mv_c]
+                cr_last_py[mv_c] = py_c[mv_c]
 
     all_x = np.concatenate(ev_x_chunks)
     all_y = np.concatenate(ev_y_chunks)
@@ -361,15 +521,27 @@ def extract_stage1_observations(
     eval_dt_s: float = 0.010,
     tau_sae_s: float = 0.010,
     tau_div: float = 0.65,
+    use_imu_comp: bool = True,
 ) -> list[Stage1GridObs]:
     """Extract blind Stage 1 16x16 spatial-grid observations from raw events.
 
-    Reads ONLY ``(x, y, t_us, p)`` and IMU gyro ``(wx, wy, wz)``. Uses
-    generalizable orientation-anisotropy and gap-tolerant row/column continuity
-    cues rather than hardcoded pixel coordinates.
+    Wires Phase 0's exact Tier 1 IMU-compensated optical-flow pipeline directly
+    into Phase 1A (zero discarded gyro results, zero centroid shortcuts):
+      1. Polarity-separated fine SAE timestamp trail flow estimation (``v_raw``)
+      2. Pinhole camera rotation Jacobian flow subtraction (``v_comp = v_raw - v_rot``)
+         when ``use_imu_comp=True`` (skipped only for the IMU OFF causal ablation)
+      3. 3x3 spatial median filter + genuine 2D radial half-divergence
+         ``0.5 * (dv_x/dx + dv_y/dy)`` (1/s)
+      4. Gap-tolerant horizontal/vertical edge anisotropy cues for Stage 2 VFT
     """
     cx_grid, cy_grid = _cell_centers_16()
     sae_t = np.full((IRIS_GRID_H, IRIS_GRID_W), -np.inf, dtype=np.float64)
+    t_sae_pos = np.full((IRIS_SENSOR_H, IRIS_SENSOR_W), -np.inf, dtype=np.float64)
+    t_sae_neg = np.full((IRIS_SENSOR_H, IRIS_SENSOR_W), -np.inf, dtype=np.float64)
+    v_raw_x = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
+    v_raw_y = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
+    flow_init = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=bool)
+
     ev_t_s = stream.t_us.astype(np.float64) * 1e-6
     ev_gx = np.minimum((stream.x.astype(np.int32) * IRIS_GRID_W) // IRIS_SENSOR_W, IRIS_GRID_W - 1)
     ev_gy = np.minimum((stream.y.astype(np.int32) * IRIS_GRID_H) // IRIS_SENSOR_H, IRIS_GRID_H - 1)
@@ -381,13 +553,7 @@ def extract_stage1_observations(
 
     n_ev = ev_t_s.size
     ev_idx = 0
-
-    prev_cnt = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
-    prev_mx = cx_grid.copy()
-    prev_my = cy_grid.copy()
-    prev_fg_cx = PRINCIPAL_X
-    prev_fg_cy = PRINCIPAL_Y
-    prev_has_fg = False
+    flow_alpha = 0.45
 
     div_ema = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
     vx_ema = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
@@ -404,6 +570,13 @@ def extract_stage1_observations(
         age = np.maximum(0.0, t_now - sae_t)
         sae_act = np.where(np.isfinite(sae_t), np.exp(-age / tau_sae_s), 0.0)
 
+        # 1. Estimate raw local optical flow v_raw strictly from SAE event trails
+        grid_vx_samples: list[list[list[float]]] = [
+            [[] for _ in range(IRIS_GRID_W)] for _ in range(IRIS_GRID_H)
+        ]
+        grid_vy_samples: list[list[list[float]]] = [
+            [[] for _ in range(IRIS_GRID_W)] for _ in range(IRIS_GRID_H)
+        ]
         win_cnt = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
         sum_x = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
         sum_y = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
@@ -419,17 +592,79 @@ def extract_stage1_observations(
             np.add.at(sum_y, (gy_w, gx_w), yw)
             np.add.at(sum_xx, (gy_w, gx_w), xw * xw)
             np.add.at(sum_yy, (gy_w, gx_w), yw * yw)
+            n_win = ev_idx - t0
+            if n_win > 1200:
+                sel = np.linspace(t0, ev_idx - 1, 1200, dtype=np.int64)
+                _estimate_local_flow_from_sae(
+                    stream.x[sel],
+                    stream.y[sel],
+                    ev_t_s[sel],
+                    stream.p[sel],
+                    t_sae_pos,
+                    t_sae_neg,
+                    grid_vx_samples,
+                    grid_vy_samples,
+                    tau_sae_s,
+                )
+            else:
+                _estimate_local_flow_from_sae(
+                    stream.x[t0:ev_idx],
+                    stream.y[t0:ev_idx],
+                    ev_t_s[t0:ev_idx],
+                    stream.p[t0:ev_idx],
+                    t_sae_pos,
+                    t_sae_neg,
+                    grid_vx_samples,
+                    grid_vy_samples,
+                    tau_sae_s,
+                )
 
+        for gy in range(IRIS_GRID_H):
+            for gx in range(IRIS_GRID_W):
+                xs_s = grid_vx_samples[gy][gx]
+                n_s = len(xs_s)
+                if n_s >= 2:
+                    xs_s.sort()
+                    ys_s = grid_vy_samples[gy][gx]
+                    ys_s.sort()
+                    mid = n_s >> 1
+                    m_vx = 0.5 * (xs_s[mid - 1] + xs_s[mid]) if (n_s & 1) == 0 else xs_s[mid]
+                    m_vy = 0.5 * (ys_s[mid - 1] + ys_s[mid]) if (n_s & 1) == 0 else ys_s[mid]
+                    if not flow_init[gy, gx]:
+                        v_raw_x[gy, gx] = m_vx
+                        v_raw_y[gy, gx] = m_vy
+                        flow_init[gy, gx] = True
+                    else:
+                        v_raw_x[gy, gx] = (1.0 - flow_alpha) * v_raw_x[gy, gx] + flow_alpha * m_vx
+                        v_raw_y[gy, gx] = (1.0 - flow_alpha) * v_raw_y[gy, gx] + flow_alpha * m_vy
+
+        active_mask = flow_init & (sae_act > 0.10)
+
+        # 2. Pinhole IMU rotational-flow subtraction: v_comp = v_raw - v_rot
+        if use_imu_comp:
+            wx_i = float(np.interp(t_now, stream.imu_t_s, stream.wx))
+            wy_i = float(np.interp(t_now, stream.imu_t_s, stream.wy))
+            wz_i = float(np.interp(t_now, stream.imu_t_s, stream.wz))
+            v_rot_x, v_rot_y = pinhole_rotational_flow(
+                cx_grid, cy_grid, wx_i, wy_i, wz_i, f=FOCAL_LENGTH_PX
+            )
+            vx_comp = _median_grid_3x3(v_raw_x - v_rot_x, active_mask)
+            vy_comp = _median_grid_3x3(v_raw_y - v_rot_y, active_mask)
+        else:
+            vx_comp = _median_grid_3x3(v_raw_x, active_mask)
+            vy_comp = _median_grid_3x3(v_raw_y, active_mask)
+
+        # 3. Genuine 2D radial half-divergence from compensated flow field
+        div_inst = np.clip(_compute_radial_divergence(vx_comp, vy_comp, active_mask), 0.0, 5.0)
+
+        # 4. Generalizable horizontal/vertical edge anisotropy cues (gap-tolerant)
         has_ev = win_cnt >= 2.0
         mx = np.where(has_ev, sum_x / np.maximum(win_cnt, 1.0), cx_grid)
         my = np.where(has_ev, sum_y / np.maximum(win_cnt, 1.0), cy_grid)
         var_x = np.where(has_ev, np.maximum(0.0, sum_xx / np.maximum(win_cnt, 1.0) - mx * mx), 0.0)
         var_y = np.where(has_ev, np.maximum(0.0, sum_yy / np.maximum(win_cnt, 1.0) - my * my), 0.0)
 
-        # Generalizable horizontal edge continuity (gap-tolerant 5-column window):
-        # static horizontal barriers exhibit high horizontal variance relative to
-        # vertical variance across most columns in a local horizontal band.
-        h_cell = np.where((win_cnt >= 2.0) & (var_x > 1.6 * var_y) & (var_y <= 42.0),
+        h_cell = np.where((win_cnt >= 7.0) & (var_x > 1.8 * var_y) & (var_y <= 36.0),
                           var_x / (var_x + var_y + 1.0), 0.0)
         h_active = (h_cell > 0.45).astype(np.float64)
         h_span = np.zeros_like(h_cell)
@@ -439,13 +674,9 @@ def extract_stage1_observations(
             tx = slice(max(0, -dx), IRIS_GRID_W + min(0, -dx))
             h_span[:, tx] += h_cell[:, sx]
             h_cnt[:, tx] += h_active[:, sx]
-        # Tolerates 1-2 gap cells in a 5-cell span (>= 3 active horizontal cells)
         horiz_inst = np.where(h_cnt >= 3.0, np.clip(h_span / np.maximum(h_cnt, 1.0), 0.0, 1.0), 0.0)
 
-        # Generalizable vertical edge continuity (gap-tolerant 5-row window):
-        # vertical boundaries exhibit high vertical variance relative to horizontal
-        # variance sustained along a column.
-        v_cell = np.where((win_cnt >= 2.0) & (var_y > 1.6 * var_x) & (var_x <= 36.0),
+        v_cell = np.where((win_cnt >= 3.0) & (var_y > 1.8 * var_x) & (var_x <= 36.0),
                           var_y / (var_x + var_y + 1.0), 0.0)
         v_active = (v_cell > 0.45).astype(np.float64)
         v_span = np.zeros_like(v_cell)
@@ -457,73 +688,21 @@ def extract_stage1_observations(
             v_cnt[ty, :] += v_active[sy, :]
         vert_inst = np.where(v_cnt >= 3.0, np.clip(v_span / np.maximum(v_cnt, 1.0), 0.0, 1.0), 0.0)
 
-        # IMU rotational flow reference (pinhole camera rotation Jacobian)
-        wx_i = float(np.interp(t_now, stream.imu_t_s, stream.wx))
-        wy_i = float(np.interp(t_now, stream.imu_t_s, stream.wy))
-        wz_i = float(np.interp(t_now, stream.imu_t_s, stream.wz))
-        _ = pinhole_rotational_flow(cx_grid, cy_grid, wx_i, wy_i, wz_i, f=FOCAL_LENGTH_PX)
-
-        # Foreground cluster (suppresses sparse background & 1-event salt-and-pepper noise)
-        fg_mask = win_cnt >= 3.0
-        vx_inst = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
-        vy_inst = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
-        div_inst = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
-
-        if np.count_nonzero(fg_mask) >= 3:
-            w_fg = win_cnt[fg_mask]
-            cx_fg = float(np.sum(mx[fg_mask] * w_fg) / np.sum(w_fg))
-            cy_fg = float(np.sum(my[fg_mask] * w_fg) / np.sum(w_fg))
-
-            # Track foreground centroid displacement (rejects wraparound jumps)
-            if prev_has_fg:
-                dcx = cx_fg - prev_fg_cx
-                dcy = cy_fg - prev_fg_cy
-                if abs(dcx) < 28.0 and abs(dcy) < 28.0:
-                    vx_inst[fg_mask] = dcx / eval_dt_s
-                    vy_inst[fg_mask] = dcy / eval_dt_s
-
-            # Also track coherent spatial cluster spread to compute radial divergence
-            r_cells = np.hypot(cx_grid[fg_mask] - cx_fg, cy_grid[fg_mask] - cy_fg)
-            mean_r = float(np.mean(r_cells))
-            spread_x = float(np.std(mx[fg_mask]))
-            spread_y = float(np.std(my[fg_mask]))
-            # Aspect-agnostic compactness + expansion estimate
-            valid_both = has_ev & (prev_cnt >= 2.0)
-            div_core = 0.0
-            if np.any(valid_both):
-                dx_c = mx - prev_mx
-                dy_c = my - prev_my
-                rx_c = mx - cx_fg
-                ry_c = my - cy_fg
-                r2_c = rx_c * rx_c + ry_c * ry_c
-                ok_r = valid_both & (r2_c > 256.0)
-                if np.count_nonzero(ok_r) >= 2:
-                    rad_dot = (dx_c[ok_r] * rx_c[ok_r] + dy_c[ok_r] * ry_c[ok_r]) / r2_c[ok_r]
-                    div_core = float(np.clip(np.median(rad_dot) / eval_dt_s, 0.0, 5.0))
-
-            # Peripheral translating objects exhibit narrow vertical extent and
-            # strong coherent horizontal speed; radial expansion is near zero.
-            fg_speed = float(np.hypot(np.mean(vx_inst[fg_mask]), np.mean(vy_inst[fg_mask])))
-            is_compact_crossing = (fg_speed > 130.0) and (min(spread_x, spread_y) < 24.0)
-            if not is_compact_crossing and mean_r > 18.0 and (spread_x > 18.0 or spread_y > 18.0):
-                mean_fg_rate = float(np.mean(w_fg))
-                div_inst[fg_mask] = 0.55 * div_core + 0.16 * max(0.0, mean_fg_rate - 2.2)
-
-            prev_fg_cx = cx_fg
-            prev_fg_cy = cy_fg
-            prev_has_fg = True
-        else:
-            prev_has_fg = False
-
         # Temporal EMA smoothing (mirrors RTL macro-cell IIR accumulators)
-        a_f = 0.35
+        a_f = 0.45
         div_ema = (1.0 - a_f) * div_ema + a_f * div_inst
-        vx_ema = (1.0 - a_f) * vx_ema + a_f * vx_inst
-        vy_ema = (1.0 - a_f) * vy_ema + a_f * vy_inst
+        vx_ema = (1.0 - a_f) * vx_ema + a_f * vx_comp
+        vy_ema = (1.0 - a_f) * vy_ema + a_f * vy_comp
         horiz_ema = (1.0 - a_f) * horiz_ema + a_f * horiz_inst
         vert_ema = (1.0 - a_f) * vert_ema + a_f * vert_inst
 
-        peak_div = float(np.max(div_ema))
+        pos_div = div_ema[active_mask & (div_ema > 0.0)]
+        if pos_div.size >= 4:
+            k_top = min(6, pos_div.size)
+            peak_div = float(np.mean(np.partition(pos_div, -k_top)[-k_top:]))
+        else:
+            peak_div = float(np.max(pos_div)) if pos_div.size > 0 else 0.0
+
         if t_now >= 0.030 and peak_div >= tau_div:
             ttc_est_ms = int(np.clip(round(1000.0 / max(peak_div, 1e-6)), IRIS_TTC_MIN_MS, IRIS_TTC_MAX_MS))
         else:
@@ -541,9 +720,5 @@ def extract_stage1_observations(
                 ttc_est_ms=ttc_est_ms,
             )
         )
-
-        prev_cnt = win_cnt
-        prev_mx = mx
-        prev_my = my
 
     return obs_list
