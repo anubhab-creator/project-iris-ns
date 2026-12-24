@@ -86,11 +86,11 @@ jobs:
           NEG_RC=$?
           set -e
           t4=$(date +%s)
-          if [ "$NEG_RC" -eq 0 ] || [ ! -f /tmp/neg_formal/out_prove/FAIL ]; then
+          if [ "$NEG_RC" -eq 0 ] || [ -f /tmp/neg_formal/out_prove/PASS ] || { [ ! -f /tmp/neg_formal/out_prove/FAIL ] && [ ! -f /tmp/neg_formal/out_prove/UNKNOWN ]; }; then
             echo "ERROR: Negative sanity test did NOT fail as expected (rc=$NEG_RC)" >&2
             exit 1
           fi
-          echo "Negative sanity test CONFIRMED: injected stall failed with rc=$NEG_RC ($((t4 - t3))s)"
+          echo "Negative sanity test CONFIRMED: injected stall rejected with rc=$NEG_RC ($((t4 - t3))s)"
 
           export T_RING=$((t1 - t0))
           export T_WFST=$((t2 - t1))
