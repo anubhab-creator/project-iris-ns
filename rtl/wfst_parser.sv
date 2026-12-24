@@ -622,6 +622,8 @@ module wfst_parser #(
         end else begin
             if (sym_ready) begin
                 f_busy_cycles <= sym_valid ? 16'd1 : 16'd0;
+            end else if (fsm == ST_NORM_EMIT) begin
+                f_busy_cycles <= 16'd0;
             end else begin
                 f_busy_cycles <= f_busy_cycles + 16'd1;
             end
