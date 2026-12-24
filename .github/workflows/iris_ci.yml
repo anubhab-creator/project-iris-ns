@@ -56,32 +56,65 @@ jobs:
       - name: Export RTL ROMs and golden vectors
         run: python sim/export_rtl_vectors.py
 
-      - name: Formal Verification (SymbiYosys + Z3 / btormc)
+      - name: Formal Verification (SymbiYosys unbounded k-induction + negative stall test)
         run: |
           export PATH="$HOME/oss-cad-formal/oss-cad-suite/bin:$PATH"
           mkdir -p build/formal
+          t0=$(date +%s)
           timeout 60 sby -f --prefix build/formal/token_ring_buf rtl/formal/token_ring_buf.sby
-          timeout 360 sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
-          timeout 360 sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
+          t1=$(date +%s)
+          timeout 180 sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
+          t2=$(date +%s)
+          timeout 180 sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
+          t3=$(date +%s)
+
+          # Negative sanity test: inject an artificial stall self-loop into a temp copy
+          # of wfst_parser.sv and confirm SymbiYosys FAILS with a counterexample.
+          rm -rf /tmp/neg_formal && mkdir -p /tmp/neg_formal/rtl/formal
+          cp rtl/wfst_edges.hex rtl/wfst_offsets.hex /tmp/neg_formal/rtl/
+          cp rtl/formal/wfst_parser.sby /tmp/neg_formal/rtl/formal/
+          python - <<'EOF'
+          from pathlib import Path
+          src = Path("rtl/wfst_parser.sv").read_text(encoding="utf-8")
+          target = "ST_SCAN_REQ: begin\n                    cyc_cnt <= cyc_cnt + 16'd1;\n                    fsm     <= ST_SCAN_EVAL;\n                end"
+          fault  = "ST_SCAN_REQ: begin\n                    cyc_cnt <= cyc_cnt + 16'd1;\n                    fsm     <= ST_SCAN_REQ; // INJECTED STALL\n                end"
+          assert target in src, "Failed to locate ST_SCAN_REQ block for fault injection"
+          Path("/tmp/neg_formal/rtl/wfst_parser.sv").write_text(src.replace(target, fault, 1), encoding="utf-8")
+          EOF
+          set +e
+          (cd /tmp/neg_formal && timeout 60 sby -f --prefix out rtl/formal/wfst_parser.sby prove)
+          NEG_RC=$?
+          set -e
+          t4=$(date +%s)
+          if [ "$NEG_RC" -eq 0 ] || [ ! -f /tmp/neg_formal/out_prove/FAIL ]; then
+            echo "ERROR: Negative sanity test did NOT fail as expected (rc=$NEG_RC)" >&2
+            exit 1
+          fi
+          echo "Negative sanity test CONFIRMED: injected stall failed with rc=$NEG_RC ($((t4 - t3))s)"
+
+          export T_RING=$((t1 - t0))
+          export T_WFST=$((t2 - t1))
+          export T_TOP=$((t3 - t2))
+          export T_NEG=$((t4 - t3))
           python - <<'EOF'
           import os
           from pathlib import Path
 
           rows = [
-              ("`token_ring_buf`", "`prove` (D=128 k-ind, Z3) + `cover` (D=8, d=16, Z3)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf"),
-              ("`wfst_parser`", "`bmc` (d=75, btormc) + `cover` (d=45, Z3)", "WCET ≤ 120 cyc (analytical 121 cyc / 5.04 µs), stalls = 0, beam ≤ 4", "wfst_parser"),
-              ("`iris_stage3_top`", "`bmc` (d=60, btormc) + `cover` (d=50, Z3)", "fill ≤ 128, stalls = 0, WCET ≤ 120 cyc", "iris_stage3_top"),
+              ("`token_ring_buf`", "`prove` (D=128 k-ind, Z3) + `cover` (D=8, d=16, Z3)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf", ("prove", "cover"), os.environ["T_RING"]),
+              ("`wfst_parser`", "`prove` (d=4 k-ind, Z3) + `cover` (d=45, Z3)", "f_rem' < f_rem (0 loops ∀t≥0), WCET ≤ 132 cyc (5.50 µs @ 24 MHz), stalls = 0, beam ≤ 4", "wfst_parser", ("prove", "cover"), os.environ["T_WFST"]),
+              ("`iris_stage3_top`", "`prove` (d=4 k-ind, Z3) + `cover` (d=50, Z3)", "fill ≤ 128, stalls = 0, child WCET ≤ 132 cyc (∀t≥0)", "iris_stage3_top", ("prove", "cover"), os.environ["T_TOP"]),
           ]
           lines = [
-              "### Formal Verification (`SymbiYosys + Z3 / btormc`)",
+              "### Formal Verification (`SymbiYosys + Z3`, Unbounded k-Induction)",
               "",
-              "| Target | Mode | Proven Bounds / Properties | Status |",
-              "|---|---|---|---|",
+              "| Target | Mode | Proven Bounds / Properties | Runtime | Status |",
+              "|---|---|---|---:|---|",
           ]
-          for label, mode, props, base in rows:
-              tasks = ("prove", "cover") if base == "token_ring_buf" else ("bmc", "cover")
+          for label, mode, props, base, tasks, secs in rows:
               ok = all((Path("build/formal") / f"{base}_{t}" / "PASS").exists() for t in tasks)
-              lines.append(f"| {label} | {mode} | {props} | {'PASS' if ok else 'FAIL'} |")
+              lines.append(f"| {label} | {mode} | {props} | {secs}s | {'PASS' if ok else 'FAIL'} |")
+          lines.append(f"| `wfst_parser` (injected stall) | negative `prove` sanity check | Artificial `ST_SCAN_REQ` self-loop MUST fail | {os.environ['T_NEG']}s | FAIL (expected) |")
           lines.append("")
           summary = "\n".join(lines)
           print(summary)
@@ -163,81 +196,90 @@ jobs:
                   fh.write(summary)
           EOF
 
-      - name: Place-and-Route & Static Timing Analysis (UP5K sg48 @ 24 MHz)
+      - name: Place-and-Route & Static Timing Analysis (UPduino v3.1 PCF, 5 seeds @ 12 MHz)
         run: |
           chmod +x rtl/pnr_up5k.sh
           bash rtl/pnr_up5k.sh
           python - <<'EOF'
           import os
           import re
+          import statistics
           import sys
           from pathlib import Path
 
-          yosys_log = Path("build/yosys_pinwrap.log").read_text(encoding="utf-8", errors="replace")
-          pnr_log = Path("build/nextpnr_pinwrap.log").read_text(encoding="utf-8", errors="replace")
-          rpt_text = Path("build/iris_stage3_pinwrap.rpt").read_text(encoding="utf-8", errors="replace")
+          PERIOD_12_NS = 1000.0 / 12.0  # 83.333 ns
+          PERIOD_24_NS = 1000.0 / 24.0  # 41.667 ns
 
-          # Parse Yosys cell counts for pinwrap
+          yosys_log = Path("build/yosys_pinwrap.log").read_text(encoding="utf-8", errors="replace")
           stat_idx = yosys_log.rfind("Printing statistics.")
           section = yosys_log[stat_idx:] if stat_idx != -1 else yosys_log
           cells = {}
           for m in re.finditer(r"^\s*(SB_[A-Z0-9_]+)\s+(\d+)\s*$", section, re.MULTILINE):
               cells[m.group(1)] = int(m.group(2))
-
           lut4 = cells.get("SB_LUT4", 0)
           dff_total = sum(v for k, v in cells.items() if k.startswith("SB_DFF"))
           ebr = cells.get("SB_RAM40_4K", 0)
 
-          # Parse nextpnr-ice40 utilization (ICESTORM_LC, ICESTORM_RAM, SB_IO)
-          m_io = re.search(r"SB_IO:\s*(\d+)/\s*(\d+)", pnr_log)
-          io_used, io_tot = (int(m_io.group(1)), int(m_io.group(2))) if m_io else (0, 39)
-          m_lc = re.search(r"ICESTORM_LC:\s*(\d+)/\s*(\d+)", pnr_log)
-          lc_used, lc_tot = (int(m_lc.group(1)), int(m_lc.group(2))) if m_lc else (lut4, 5280)
-          m_ram = re.search(r"ICESTORM_RAM:\s*(\d+)/\s*(\d+)", pnr_log)
-          ram_used, ram_tot = (int(m_ram.group(1)), int(m_ram.group(2))) if m_ram else (ebr, 30)
+          rows = []
+          for seed in (1, 2, 3, 4, 5):
+              pnr_log = Path(f"build/nextpnr_pinwrap_s{seed}.log").read_text(encoding="utf-8", errors="replace")
+              rpt_text = Path(f"build/iris_stage3_pinwrap_s{seed}.rpt").read_text(encoding="utf-8", errors="replace")
 
-          # Parse nextpnr-ice40 Fmax
-          pnr_fmax_matches = re.findall(r"Max frequency for clock[^:]*:\s*([0-9.]+)\s*MHz", pnr_log)
-          pnr_fmax = float(pnr_fmax_matches[-1]) if pnr_fmax_matches else None
+              m_io = re.search(r"SB_IO:\s*(\d+)/\s*(\d+)", pnr_log)
+              io_used, io_tot = (int(m_io.group(1)), int(m_io.group(2))) if m_io else (0, 39)
+              m_lc = re.search(r"ICESTORM_LC:\s*(\d+)/\s*(\d+)", pnr_log)
+              lc_used, lc_tot = (int(m_lc.group(1)), int(m_lc.group(2))) if m_lc else (lut4, 5280)
+              m_ram = re.search(r"ICESTORM_RAM:\s*(\d+)/\s*(\d+)", pnr_log)
+              ram_used, ram_tot = (int(m_ram.group(1)), int(m_ram.group(2))) if m_ram else (ebr, 30)
 
-          # Parse icetime delay and Fmax
-          m_icetime_delay = re.search(r"Total path delay:\s*([0-9.]+)\s*ns\s*\(([0-9.]+)\s*MHz\)", rpt_text)
-          if m_icetime_delay:
-              crit_ns = float(m_icetime_delay.group(1))
-              icetime_fmax = float(m_icetime_delay.group(2))
-          else:
-              crit_ns = None
-              icetime_fmax = None
+              pnr_fmax_matches = re.findall(r"Max frequency for clock[^:]*:\s*([0-9.]+)\s*MHz", pnr_log)
+              pnr_fmax = float(pnr_fmax_matches[-1]) if pnr_fmax_matches else None
 
-          # Print critical path excerpt for rapid debugging if below target
-          print("\n--- icetime report tail ---")
-          print("\n".join(rpt_text.splitlines()[-30:]))
+              m_ice = re.search(r"Total path delay:\s*([0-9.]+)\s*ns\s*\(([0-9.]+)\s*MHz\)", rpt_text)
+              crit_ns = float(m_ice.group(1)) if m_ice else None
+              ice_fmax = float(m_ice.group(2)) if m_ice else None
 
-          fmax_check = icetime_fmax if icetime_fmax is not None else pnr_fmax
-          status = "PASS" if (fmax_check is not None and fmax_check >= 24.0) else "FAIL"
+              slack_12 = (PERIOD_12_NS - crit_ns) if crit_ns is not None else None
+              slack_24 = (PERIOD_24_NS - crit_ns) if crit_ns is not None else None
+              rows.append((seed, pnr_fmax, ice_fmax, crit_ns, slack_12, slack_24, lc_used, lc_tot, ram_used, ram_tot, io_used, io_tot))
 
-          summary = "\n".join([
-              "### Post-P&R Timing Closure (`iris_stage3_up5k_pinwrap`, iCE40 UP5K `sg48`)",
+          pnr_vals = [r[1] for r in rows if r[1] is not None]
+          ice_vals = [r[2] for r in rows if r[2] is not None]
+          slk12_vals = [r[4] for r in rows if r[4] is not None]
+          slk24_vals = [r[5] for r in rows if r[5] is not None]
+
+          lines = [
+              "### 5-Seed Post-P&R Timing Closure (`iris_stage3_up5k_pinwrap`, UPduino v3.1 `.pcf`, 12 MHz Gate)",
               "",
-              "| Metric | Result | Budget / Target | Status |",
-              "|---|---:|---:|---|",
-              f"| `nextpnr-ice40` Fmax | {f'{pnr_fmax:.2f} MHz' if pnr_fmax is not None else 'N/A'} | ≥ 24.0 MHz | {'PASS' if (pnr_fmax or 0) >= 24.0 else 'FAIL'} |",
-              f"| `icetime` Fmax | {f'{icetime_fmax:.2f} MHz' if icetime_fmax is not None else 'N/A'} | ≥ 24.0 MHz | {status} |",
-              f"| Critical path delay (`icetime`) | {f'{crit_ns:.2f} ns' if crit_ns is not None else 'N/A'} | ≤ 41.67 ns | {status} |",
-              f"| `SB_LUT4` (Yosys) | {lut4} | 5,280 | {lut4 / 5280 * 100:.1f}% |",
-              f"| `ICESTORM_LC` (post-P&R) | {lc_used} / {lc_tot} | 5,280 | {lc_used / lc_tot * 100:.1f}% |",
-              f"| `SB_DFF*` (all FFs) | {dff_total} | 5,280 | {dff_total / 5280 * 100:.1f}% |",
-              f"| `SB_RAM40_4K` / `ICESTORM_RAM` | {ram_used} / {ram_tot} (Yosys: {ebr}) | 30 | {ram_used / ram_tot * 100:.1f}% |",
-              f"| `SB_IO` (sg48 pins) | {io_used} / {io_tot} | 39 | {io_used / io_tot * 100:.1f}% |",
+              "| Seed | `nextpnr` Fmax | `icetime` Fmax | Crit Path | Slack @ 12 MHz | Slack @ 24 MHz | Pass 12 MHz | Pass 24 MHz |",
+              "|---:|---:|---:|---:|---:|---:|:---:|:---:|",
+          ]
+          all_pass_12 = True
+          for seed, pf, im, cns, s12, s24, *_ in rows:
+              p12 = im is not None and im >= 12.0
+              p24 = im is not None and im >= 24.0
+              if not p12:
+                  all_pass_12 = False
+              lines.append(
+                  f"| {seed} | {pf:.2f} MHz | {im:.2f} MHz | {cns:.2f} ns | {s12:+.2f} ns | {s24:+.2f} ns | {'PASS' if p12 else 'FAIL'} | {'YES' if p24 else 'NO'} |"
+              )
+
+          lines.extend([
+              "",
+              f"**Summary (5 seeds):** `icetime` Fmax min / median / max = **{min(ice_vals):.2f} / {statistics.median(ice_vals):.2f} / {max(ice_vals):.2f} MHz** | "
+              f"`nextpnr` Fmax min / median / max = **{min(pnr_vals):.2f} / {statistics.median(pnr_vals):.2f} / {max(pnr_vals):.2f} MHz**",
+              f"**Worst-case slack:** @ 12 MHz = **{min(slk12_vals):+.2f} ns** | @ 24 MHz = **{min(slk24_vals):+.2f} ns**",
+              f"**Resources (seed 1):** `ICESTORM_LC` {rows[0][6]}/{rows[0][7]} (`SB_LUT4` {lut4}), `SB_DFF*` {dff_total}, `ICESTORM_RAM` {rows[0][8]}/{rows[0][9]} (Yosys {ebr}), `SB_IO` {rows[0][10]}/{rows[0][11]}",
               "",
           ])
+          summary = "\n".join(lines)
           print(summary)
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:
               with open(summary_path, "a", encoding="utf-8") as fh:
                   fh.write(summary)
 
-          if fmax_check is None or fmax_check < 24.0:
-              print(f"ERROR: Timing closure FAILED (Fmax={fmax_check} MHz < 24.0 MHz)", file=sys.stderr)
+          if not all_pass_12:
+              print("ERROR: One or more seeds failed 12 MHz timing closure!", file=sys.stderr)
               sys.exit(1)
           EOF

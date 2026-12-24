@@ -40,8 +40,8 @@ def test_formal_token_ring_buf() -> None:
 
 
 def test_formal_wfst_parser() -> None:
-    _run_or_check_sby("wfst_parser", ("bmc", "cover"))
+    _run_or_check_sby("wfst_parser", ("prove", "cover"))
 
 
 def test_formal_iris_stage3_top() -> None:
-    _run_or_check_sby("iris_stage3_top", ("bmc", "cover"))
+    _run_or_check_sby("iris_stage3_top", ("prove", "cover"))

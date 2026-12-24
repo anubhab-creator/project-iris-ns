@@ -594,16 +594,43 @@ module wfst_parser #(
     end
 
 `ifdef FORMAL
-    reg f_past_valid = 1'b0;
+    // Unbounded 1-inductive formal verification of:
+    //   1. Strict monotonic progress (ranking function f_rem strictly decreases
+    //      on every busy cycle -> ZERO infinite loops for all t >= 0)
+    //   2. Hard real-time WCET bound (f_busy_cycles + f_rem <= 132 cycles =
+    //      5.50 us @ 24 MHz, 11.00 us @ 12 MHz, ~9x under 100 us budget)
+    //   3. Zero deadlock / stall-freedom (stall_error_cnt == 0 for all t >= 0)
+    //   4. Beam bounds (active entries <= BEAM_K, all state IDs < 10 < 128)
+    localparam logic [7:0] F_NUM_STATES = 8'd10;
+    localparam logic [4:0] F_EDGE_MAX   = 5'd13;
+    localparam logic [7:0] F_HYP_MAX    = 8'd32; // 2 + 2*13 + 1 + 3
+    localparam logic [7:0] F_WCET_MAX   = 8'd132;
+
+    reg        f_past_valid  = 1'b0;
     reg [15:0] f_busy_cycles = 16'd0;
+    reg [3:0]  f_cur_state   = 4'd0;
+    reg [4:0]  f_exact_idx   = 5'd0;
+
+    initial assume(!rst_n);
+
     always @(posedge clk) begin
         f_past_valid <= 1'b1;
         if (!rst_n) begin
             f_busy_cycles <= 16'd0;
-        end else if (sym_ready) begin
-            f_busy_cycles <= sym_valid ? 16'd1 : 16'd0;
+            f_cur_state   <= 4'd0;
+            f_exact_idx   <= 5'd0;
         end else begin
-            f_busy_cycles <= f_busy_cycles + 16'd1;
+            if (sym_ready) begin
+                f_busy_cycles <= sym_valid ? 16'd1 : 16'd0;
+            end else begin
+                f_busy_cycles <= f_busy_cycles + 16'd1;
+            end
+            if (fsm == ST_FETCH_OFF && h_idx < BEAM_K && surv_valid[h_sel]) begin
+                f_cur_state <= act_state[3:0];
+            end
+            if (fsm == ST_SCAN_EVAL && (ed_in_sym == {2'b00, cur_sym_id})) begin
+                f_exact_idx <= edge_idx;
+            end
         end
     end
 
@@ -620,26 +647,146 @@ module wfst_parser #(
                           + {2'b00, beam_valid[2]}
                           + {2'b00, beam_valid[3]};
 
+    wire [1:0] f_rem_hyps = (h_idx < 3'd4) ? (2'd3 - h_idx[1:0]) : 2'd0;
+    wire [7:0] f_hyp_tail = {1'b0, f_rem_hyps, 5'd0}; // f_rem_hyps * 32
+    wire [4:0] f_rem_edges = (edge_cnt > edge_idx) ? (edge_cnt - edge_idx) : 5'd0;
+    wire [4:0] f_rem_edges_m1 = (f_rem_edges > 5'd0) ? (f_rem_edges - 5'd1) : 5'd0;
+    wire [7:0] f_ins_b = matched_exact ? 8'd0 : 8'd3;
+
+    // Exact remaining-cycles ranking function (strictly decreases every busy cycle)
+    logic [7:0] f_rem;
+    always @* begin
+        case (fsm)
+            ST_IDLE:       f_rem = 8'd0;
+            ST_EXPIRE:     f_rem = 8'd131;
+            ST_FETCH_OFF:  f_rem = (h_idx >= 3'd4) ? 8'd2 : (f_hyp_tail + 8'd34);
+            ST_WAIT_OFF:   f_rem = f_hyp_tail + 8'd33;
+            ST_SCAN_REQ:   f_rem = f_hyp_tail + {2'd0, f_rem_edges, 1'b0} + f_ins_b + 8'd3;
+            ST_SCAN_EVAL:  f_rem = f_hyp_tail + {2'd0, f_rem_edges, 1'b0} + f_ins_b + 8'd2;
+            ST_APPLY_SKIP: f_rem = f_hyp_tail + f_ins_b + 8'd3;
+            ST_INS_CMP:    f_rem = ins_ret_next_hyp ? (f_hyp_tail + 8'd5) : (f_hyp_tail + {2'd0, f_rem_edges_m1, 1'b0} + 8'd6);
+            ST_INS_RANK:   f_rem = ins_ret_next_hyp ? (f_hyp_tail + 8'd4) : (f_hyp_tail + {2'd0, f_rem_edges_m1, 1'b0} + 8'd5);
+            ST_INS_WR:     f_rem = ins_ret_next_hyp ? (f_hyp_tail + 8'd3) : (f_hyp_tail + {2'd0, f_rem_edges_m1, 1'b0} + 8'd4);
+            ST_NORM_EMIT:  f_rem = 8'd1;
+            default:       f_rem = 8'd132;
+        endcase
+    end
+
+    wire f_in_edge_loop = (fsm == ST_SCAN_REQ) || (fsm == ST_SCAN_EVAL) ||
+                          ((fsm == ST_INS_CMP || fsm == ST_INS_RANK || fsm == ST_INS_WR) && !ins_ret_next_hyp);
+    wire f_in_post_scan = (fsm == ST_APPLY_SKIP) ||
+                          ((fsm == ST_INS_CMP || fsm == ST_INS_RANK || fsm == ST_INS_WR) && ins_ret_next_hyp);
+    wire f_in_hyp       = (fsm == ST_WAIT_OFF) || f_in_edge_loop || f_in_post_scan;
+    wire f_in_ins       = (fsm == ST_INS_CMP) || (fsm == ST_INS_RANK) || (fsm == ST_INS_WR);
+
+    wire [15:0] f_cur_off    = offset_rom[{3'd0, f_cur_state}];
+    wire [10:0] f_cur_base   = f_cur_off[10:0];
+    wire [4:0]  f_cur_cnt    = f_cur_off[15:11];
+    wire [6:0]  f_last_addr  = f_cur_base[6:0] + {2'd0, f_cur_cnt} - 7'd1;
+    wire [6:0]  f_exact_addr = edge_base[6:0] + {2'd0, f_exact_idx};
+
     always @(posedge clk) begin
         if (f_past_valid && rst_n) begin
-            // Combined invariant check (1 solver query/step):
-            //  - Hard real-time WCET <= 120 cycles (<= 5.0 us @ 24 MHz)
-            //  - Zero deadlock / stall-freedom
-            //  - Beam capacity <= BEAM_K (4) & valid state IDs < 128
-            assert(
-                (f_busy_cycles <= 16'd120) &&
-                (stall_error_cnt == 16'd0) &&
-                (f_beam_cnt <= BEAM_K[2:0]) &&
-                (!beam_valid[0] || (beam_state[0] < 8'd128)) &&
-                (!beam_valid[1] || (beam_state[1] < 8'd128)) &&
-                (!beam_valid[2] || (beam_state[2] < 8'd128)) &&
-                (!beam_valid[3] || (beam_state[3] < 8'd128))
-            );
+            // --- Primary Specification Invariants (unbounded t >= 0) ---
+            assert(fsm <= ST_NORM_EMIT);
+            assert(f_busy_cycles <= {8'd0, F_WCET_MAX});
+            assert(f_busy_cycles + {8'd0, f_rem} <= {8'd0, F_WCET_MAX});
+            assert(stall_error_cnt == 16'd0);
+            assert(f_beam_cnt <= BEAM_K[2:0]);
+            assert(!beam_valid[0] || (beam_state[0] < F_NUM_STATES));
+            assert(!beam_valid[1] || (beam_state[1] < F_NUM_STATES));
+            assert(!beam_valid[2] || (beam_state[2] < F_NUM_STATES));
+            assert(!beam_valid[3] || (beam_state[3] < F_NUM_STATES));
+
+            // Strict monotonic progress on every busy cycle (zero infinite loops!)
+            if ($past(f_past_valid) && $past(rst_n) && ($past(fsm) != ST_IDLE)) begin
+                assert(f_rem < $past(f_rem));
+            end
+
+            // --- Auxiliary 1-Inductive Structural Invariants ---
+            assert((fsm == ST_IDLE) == (f_busy_cycles == 16'd0));
+            assert(!surv_valid[0] || (surv_state[0] < F_NUM_STATES));
+            assert(!surv_valid[1] || (surv_state[1] < F_NUM_STATES));
+            assert(!surv_valid[2] || (surv_state[2] < F_NUM_STATES));
+            assert(!surv_valid[3] || (surv_state[3] < F_NUM_STATES));
+            assert(!cand_valid[0] || (cand_state[0] < F_NUM_STATES));
+            assert(!cand_valid[1] || (cand_state[1] < F_NUM_STATES));
+            assert(!cand_valid[2] || (cand_state[2] < F_NUM_STATES));
+            assert(!cand_valid[3] || (cand_state[3] < F_NUM_STATES));
+
+            // Compact candidate array (enables 1-inductive proof that first insert sets cand_valid[0])
+            if (!cand_valid[0]) assert(!cand_valid[1] && !cand_valid[2] && !cand_valid[3]);
+            if (!cand_valid[1]) assert(!cand_valid[2] && !cand_valid[3]);
+            if (!cand_valid[2]) assert(!cand_valid[3]);
+
+            if (fsm == ST_FETCH_OFF || f_in_hyp) begin
+                assert(surv_valid[0]);
+                assert(h_idx <= 3'd4);
+            end
+            if (fsm == ST_FETCH_OFF && h_idx > 3'd0) begin
+                assert(cand_valid[0]);
+            end
+            if (fsm == ST_NORM_EMIT) begin
+                assert(cand_valid[0]);
+            end
+
+            if (f_in_hyp) begin
+                assert(h_idx < 3'd4);
+                assert(surv_valid[h_idx[1:0]]);
+                assert({4'd0, f_cur_state} < F_NUM_STATES);
+                assert(off_q == f_cur_off);
+                assert(f_cur_cnt >= 5'd2);
+                assert(f_cur_cnt <= F_EDGE_MAX);
+                assert(edge_rom[f_last_addr][39:32] == IRIS_WFST_WILDCARD_SYM);
+            end
+
+            if (f_in_edge_loop || f_in_post_scan) begin
+                assert(edge_base == f_cur_base);
+                assert(edge_cnt == f_cur_cnt);
+            end
+
+            if (f_in_edge_loop) begin
+                assert(edge_idx < edge_cnt);
+                assert(edge_read_addr < 11'd128);
+            end
+            if (fsm == ST_SCAN_EVAL) begin
+                assert(edge_q == edge_rom[edge_read_addr[6:0]]);
+            end
+
+            // At most one exact match per hypothesis (guaranteed by duplicate-free ROM)
+            if (f_in_edge_loop && matched_exact) begin
+                assert(f_exact_idx < edge_cnt);
+                assert((fsm == ST_SCAN_REQ || fsm == ST_SCAN_EVAL) ? (f_exact_idx < edge_idx) : (f_exact_idx <= edge_idx));
+                assert(edge_rom[f_exact_addr][39:32] == {2'b00, cur_sym_id});
+            end
+
+            if (f_in_ins) begin
+                assert(ins_state < F_NUM_STATES);
+                if (!ins_ret_next_hyp) assert(matched_exact);
+            end
+            if (has_skip && f_in_hyp) begin
+                assert(skip_dst < F_NUM_STATES);
+            end
+
+            // Guarantee cand_valid[0] becomes 1 before advancing past h_idx == 0
+            if ((fsm == ST_SCAN_REQ || fsm == ST_SCAN_EVAL) && matched_exact) begin
+                assert(cand_valid[0]);
+            end
+            if (f_in_post_scan) begin
+                assert(matched_exact || has_skip);
+                if (matched_exact) assert(cand_valid[0]);
+            end
+            if (fsm == ST_INS_RANK && !cand_valid[0]) begin
+                assert((eq_hit_q == 4'b0000) && lt_slot_q[0] && lt_slot_q[3]);
+            end
+            if (fsm == ST_INS_WR && !cand_valid[0]) begin
+                assert(wr_do && (wr_pos == 2'd0));
+            end
         end
     end
 
 `ifdef COVER_WFST
-    // Legal witness scenario for fast non-vacuity cover (BMC remains 100% unconstrained)
+    // Legal witness scenario for fast non-vacuity cover (prove remains 100% unconstrained)
     always @(posedge clk) begin
         if (f_past_valid && rst_n) begin
             assume(sym_valid);

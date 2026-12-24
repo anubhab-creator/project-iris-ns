@@ -306,164 +306,133 @@ class WfstParser:
         sym_bytes: list[int],
         timestamp_ms: int,
         ttc_est_ms: int = IRIS_TTC_NONE,
+        track_subject: int | None = None,
+        sector_obj: int = (8 << 4) | 0x00,
     ) -> list[SceneToken]:
         """Parse one window's packed 1-byte ``Sigma`` symbol burst.
 
-        Runs fixed Viterbi beam search (``K = 4``) with ``50 ms`` state TTL and
-        emits packed 8-byte ``iris_scene_token_t`` records into the 1 KB ring buffer.
+        Executes the exact per-symbol hardware semantics of ``rtl/wfst_parser.sv``:
+        - Advances TTL age and expires non-idle hypotheses with ``age > state_ttl_ms``
+        - Expands each surviving beam hypothesis through the packed 6-byte
+          ``wfst_edge_t`` table (with wildcard skip ``in_sym == 0xFF`` fallback)
+        - Deduplicates by ``dst_state`` keeping lowest cost; prunes to top ``K = 4``
+          sorted deterministically by ``(cost, state)``
+        - Re-normalizes beam costs after EVERY symbol
+        - Emits a packed 8-byte ``iris_scene_token_t`` into the 1 KB ring buffer
+          strictly when the winning candidate ``beam[0]`` traversed an edge with
+          ``emit_token == True`` (zero Python-only rules or overrides).
         """
-        dt_ms = max(0, timestamp_ms - self._last_t_ms)
-        self._last_t_ms = timestamp_ms
-
-        # Advance TTL age and expire stale non-idle hypotheses
-        beam: list[BeamHyp] = []
-        for h in self._beam:
-            new_age = 0 if h.state == S_IDLE else h.age_ms + dt_ms
-            if h.state == S_IDLE or new_age <= self.state_ttl_ms:
-                beam.append(BeamHyp(h.state, h.cost, new_age, h.pred_id, h.urgency, h.conf))
-        if not beam:
-            beam = [BeamHyp(S_IDLE, cost=0, age_ms=0, pred_id=0, urgency=0, conf=12)]
+        if track_subject is None:
+            track_subject = ((self._track_id & 0x0F) << 4) | 0x01
 
         emitted: list[SceneToken] = []
+        ts_u16 = timestamp_ms & 0xFFFF
+        ttc_u16 = ttc_est_ms & 0xFFFF
+        tr_id = (track_subject >> 4) & 0x0F
+        subj_cls = track_subject & 0x0F
+        sec_id = (sector_obj >> 4) & 0x0F
+        anc_cls = sector_obj & 0x0F
 
-        # Track whether relational veto cues appeared in this frame's symbol burst
-        sym_ids = [unpack_sym(b)[0] for b in sym_bytes]
-        has_barrier = (
-            int(SigmaSymbol.BARRIER_STATIC) in sym_ids
-            or int(SigmaSymbol.OCCLUSION_HOLD) in sym_ids
-        )
-        has_doorway = (
-            int(SigmaSymbol.LANE_BOUNDARY_L) in sym_ids
-            and int(SigmaSymbol.LANE_BOUNDARY_R) in sym_ids
-        )
-        has_crossing = int(SigmaSymbol.TRANS_FLOW_LAT) in sym_ids
-        has_loom = any(
-            s in sym_ids
-            for s in (
-                int(SigmaSymbol.DIV_MED),
-                int(SigmaSymbol.DIV_HIGH),
-                int(SigmaSymbol.DIV_CRITICAL),
-            )
-        )
-
-        # Feed each symbol through the packed-byte WFST transition table
         for sb in sym_bytes:
-            sym_id, sym_conf = unpack_sym(sb)
-            next_best: dict[int, tuple[BeamHyp, WfstEdge | None]] = {}
+            sym_id, sym_conf = unpack_sym(sb & 0xFF)
+            dt_ms = (ts_u16 - self._last_t_ms) & 0xFFFF
+            self._last_t_ms = ts_u16
 
-            for hyp in beam:
+            # ST_EXPIRE: advance TTL age and expire stale non-idle hypotheses
+            surviving: list[BeamHyp] = []
+            for h in self._beam:
+                new_age = 0 if h.state == S_IDLE else min(127, h.age_ms + dt_ms)
+                if h.state == S_IDLE or new_age <= self.state_ttl_ms:
+                    surviving.append(
+                        BeamHyp(h.state, h.cost, new_age, h.pred_id, h.urgency, h.conf)
+                    )
+            if not surviving:
+                surviving = [BeamHyp(S_IDLE, cost=0, age_ms=0, pred_id=0, urgency=0, conf=12)]
+
+            # Expand each surviving beam hypothesis through packed wfst_edge_t table
+            cand_map: dict[int, tuple[BeamHyp, bool]] = {}
+            for hyp in surviving:
                 edges = self._edges_for_state(hyp.state)
                 matched_exact = False
+                skip_edge: WfstEdge | None = None
+
                 for edge in edges:
-                    if edge.in_sym == sym_id:
+                    if edge.in_sym == IRIS_WFST_WILDCARD_SYM:
+                        skip_edge = edge
+                    elif edge.in_sym == sym_id:
                         matched_exact = True
-                        new_cost = hyp.cost + edge.cost_q8 - sym_conf
-                        new_age = 0 if edge.dst_state != hyp.state else hyp.age_ms
+                        nc = max(0, min(65535, hyp.cost + edge.cost_q8 - sym_conf))
+                        na = 0 if edge.dst_state != hyp.state else hyp.age_ms
+                        np_id = edge.predicate_id if edge.predicate_id != 0 else hyp.pred_id
+                        nu = edge.urgency_delta if edge.urgency_delta != 0 else hyp.urgency
+                        nconf = min(15, 8 + (sym_conf << 1))
                         cand = BeamHyp(
                             state=edge.dst_state,
-                            cost=max(0, new_cost),
-                            age_ms=new_age,
-                            pred_id=edge.predicate_id if edge.predicate_id else hyp.pred_id,
-                            urgency=edge.urgency_delta if edge.urgency_delta else hyp.urgency,
-                            conf=min(15, 8 + sym_conf * 2),
+                            cost=nc,
+                            age_ms=na,
+                            pred_id=np_id,
+                            urgency=nu,
+                            conf=nconf,
                         )
-                        prev = next_best.get(cand.state)
+                        prev = cand_map.get(cand.state)
                         if prev is None or cand.cost < prev[0].cost:
-                            next_best[cand.state] = (cand, edge)
+                            cand_map[cand.state] = (cand, bool(edge.emit_token))
 
-                # Always permit wildcard skip transition (in_sym == 0xFF)
-                if not matched_exact:
-                    for edge in edges:
-                        if edge.in_sym == IRIS_WFST_WILDCARD_SYM:
-                            cand = BeamHyp(
-                                state=edge.dst_state,
-                                cost=hyp.cost + edge.cost_q8,
-                                age_ms=hyp.age_ms,
-                                pred_id=hyp.pred_id,
-                                urgency=hyp.urgency,
-                                conf=max(1, hyp.conf - 1),
-                            )
-                            prev = next_best.get(cand.state)
-                            if prev is None or cand.cost < prev[0].cost:
-                                next_best[cand.state] = (cand, None)
-                            break
+                # ST_APPLY_SKIP: wildcard skip transition (in_sym == 0xFF) iff no exact match
+                if (not matched_exact) and (skip_edge is not None):
+                    nc = min(65535, hyp.cost + skip_edge.cost_q8)
+                    nconf = max(1, hyp.conf - 1)
+                    cand = BeamHyp(
+                        state=skip_edge.dst_state,
+                        cost=nc,
+                        age_ms=hyp.age_ms,
+                        pred_id=hyp.pred_id,
+                        urgency=hyp.urgency,
+                        conf=nconf,
+                    )
+                    prev = cand_map.get(cand.state)
+                    if prev is None or cand.cost < prev[0].cost:
+                        cand_map[cand.state] = (cand, False)
 
-            if not next_best:
+            if not cand_map:
                 # Should never happen thanks to wildcard skip transitions
                 self._syntax_stalls += 1
-                beam = [BeamHyp(S_IDLE, cost=0, age_ms=0, pred_id=0, urgency=0, conf=8)]
+                self._beam = [BeamHyp(S_IDLE, cost=0, age_ms=0, pred_id=0, urgency=0, conf=12)]
+                self._beam_cost_history.append(0)
                 continue
 
-            # Prune strictly to Viterbi beam width K = 4
-            ranked = sorted(next_best.values(), key=lambda pair: pair[0].cost)[: self.beam_width]
-            beam = [pair[0] for pair in ranked]
+            # Deterministic hardware tie-break by (cost, state); prune to top K
+            ranked = sorted(cand_map.values(), key=lambda pair: (pair[0].cost, pair[0].state))[: self.beam_width]
+            min_cost = ranked[0][0].cost
+            win_hyp, win_emit = ranked[0]
 
-        # Re-normalize beam costs to prevent unbounded integer growth
-        min_cost = min(h.cost for h in beam)
-        self._beam_cost_history.append(int(min_cost))
-        self._beam = [
-            BeamHyp(h.state, h.cost - min_cost, h.age_ms, h.pred_id, h.urgency, h.conf)
-            for h in beam
-        ]
+            # ST_NORM_EMIT: re-normalize beam costs and emit iff cand_emit[0] == 1
+            self._beam_cost_history.append(int(min_cost))
+            self._beam = [
+                BeamHyp(
+                    h.state,
+                    h.cost - min_cost,
+                    h.age_ms,
+                    h.pred_id,
+                    h.urgency,
+                    h.conf,
+                )
+                for h, _ in ranked
+            ]
 
-        # Emit single highest-scoring scene token for this frame based on winning
-        # WFST beam state and relational veto priority.
-        if has_barrier and (has_loom or any(h.state in (S_BARRIER_SEEN, S_BARRIER_SAFE) for h in self._beam)):
-            tok = SceneToken(
-                track_id=self._track_id,
-                subject_class=2,
-                predicate_id=int(PredicateId.OCCLUDED_BARRIER_SAFE),
-                sector_id=8,
-                anchor_class=1,  # Static barrier anchor
-                urgency_tier=2,
-                wfst_conf=13,
-                ttc_ms=ttc_est_ms,
-                timestamp_ms=timestamp_ms & 0xFFFF,
-            )
-            self.ring.push(tok)
-            emitted.append(tok)
-        elif has_doorway and (has_loom or any(h.state in (S_DOORWAY_L, S_DOORWAY_R, S_DOORWAY_SAFE) for h in self._beam)):
-            tok = SceneToken(
-                track_id=self._track_id,
-                subject_class=0,
-                predicate_id=int(PredicateId.BENIGN_EXPANSION),
-                sector_id=8,
-                anchor_class=2,  # Bilateral doorway anchor
-                urgency_tier=1,
-                wfst_conf=13,
-                ttc_ms=IRIS_TTC_NONE,
-                timestamp_ms=timestamp_ms & 0xFFFF,
-            )
-            self.ring.push(tok)
-            emitted.append(tok)
-        elif has_crossing and not has_loom:
-            tok = SceneToken(
-                track_id=self._track_id,
-                subject_class=3,
-                predicate_id=int(PredicateId.CROSSING_FAST),
-                sector_id=3,
-                anchor_class=0,
-                urgency_tier=2,
-                wfst_conf=12,
-                ttc_ms=IRIS_TTC_NONE,
-                timestamp_ms=timestamp_ms & 0xFFFF,
-            )
-            self.ring.push(tok)
-            emitted.append(tok)
-        elif has_loom and any(h.state in (S_LOOM_CENTER, S_LOOM_CONFIRM) for h in self._beam):
-            win = next(h for h in self._beam if h.state in (S_LOOM_CENTER, S_LOOM_CONFIRM))
-            tok = SceneToken(
-                track_id=self._track_id,
-                subject_class=1,
-                predicate_id=int(PredicateId.LOOMING_IN_LANE),
-                sector_id=8,
-                anchor_class=0,
-                urgency_tier=min(15, max(10, win.urgency)),
-                wfst_conf=min(15, win.conf),
-                ttc_ms=ttc_est_ms,
-                timestamp_ms=timestamp_ms & 0xFFFF,
-            )
-            self.ring.push(tok)
-            emitted.append(tok)
+            if win_emit:
+                tok = SceneToken(
+                    track_id=tr_id,
+                    subject_class=subj_cls,
+                    predicate_id=win_hyp.pred_id & 0xFF,
+                    sector_id=sec_id,
+                    anchor_class=anc_cls,
+                    urgency_tier=win_hyp.urgency & 0x0F,
+                    wfst_conf=win_hyp.conf & 0x0F,
+                    ttc_ms=ttc_u16,
+                    timestamp_ms=ts_u16,
+                )
+                self.ring.push(tok)
+                emitted.append(tok)
 
         return emitted

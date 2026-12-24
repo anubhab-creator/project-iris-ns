@@ -1,0 +1,46 @@
+# Project IRIS-NS — Lattice iCE40 UP5K (sg48) UPduino v3.1 Pin Constraints
+#
+# Maps all 25 ports of rtl/iris_stage3_up5k_pinwrap.sv to conflict-free
+# UPduino v3.1 header GPIO pins and the onboard 12 MHz MEMS oscillator.
+#
+# Explicitly AVOIDED pins:
+#   - SPI Flash / FTDI config : 14, 15, 16, 17
+#   - RGB LED (open-drain)    : 39, 40, 41
+#   - Config / Power / NC     : 1, 5, 7 (CRESET_B), 8 (CDONE), 22, 24, 29, 30, 33
+#
+# Reference: tinyVision.ai UPduino v3.1 schematic & iCE40UP5K-SG48 package pinout.
+
+# Clock (12 MHz onboard oscillator via OSC / R16 solder jumper, GBUF pin)
+set_io clk 20
+
+# Active-low reset (right header GPIO)
+set_io rst_n 12
+
+# Byte-serial stimulus input (7 bytes LSB-first -> 56-bit stimulus word)
+set_io in_valid   13
+set_io in_ready   18
+set_io in_byte[0] 19
+set_io in_byte[1] 21
+set_io in_byte[2] 23
+set_io in_byte[3] 25
+set_io in_byte[4] 26
+set_io in_byte[5] 27
+set_io in_byte[6] 28
+set_io in_byte[7] 31
+
+# Byte-serial scene-token output (64-bit iris_scene_token_t -> 8 bytes LSB-first)
+set_io out_valid   32
+set_io out_ready   34
+set_io out_byte[0] 35
+set_io out_byte[1] 36
+set_io out_byte[2] 37
+set_io out_byte[3] 38
+set_io out_byte[4] 42
+set_io out_byte[5] 43
+set_io out_byte[6] 44
+set_io out_byte[7] 45
+
+# Status / interrupt outputs (left header GPIOs)
+set_io irq_hazard 46
+set_io err_stall  47
+set_io busy       48
