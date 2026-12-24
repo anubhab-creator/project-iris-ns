@@ -17,6 +17,7 @@ prove: read -sv -formal wfst_parser.sv
 cover: read -sv -formal -DCOVER_WFST wfst_parser.sv
 chparam -set EDGE_HEX_FILE "wfst_edges.hex" -set OFFSET_HEX_FILE "wfst_offsets.hex" wfst_parser
 prep -top wfst_parser
+memory_map -rom-only
 async2sync
 opt_clean
 
