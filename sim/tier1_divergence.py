@@ -43,8 +43,11 @@ class Tier1Config:
 
     tau_sae_s: float = 0.010       # Exponential SAE decay constant (10 ms)
     eval_dt_s: float = 0.010       # Diagnostic evaluation stride (10 ms)
-    tau_div: float = 1.00          # Wakeup threshold on smoothed half-divergence (1/s)
+    tau_div: float = 1.25          # Wakeup threshold on smoothed half-divergence (1/s)
     smooth_alpha: float = 0.45     # EMA smoothing coefficient for peak divergence
+    flow_alpha: float = 0.85       # Fast velocity EMA avoids double-EMA lag on 1/TTC ramp
+    flow_pool_k: int = 12          # Top-k coherent hazard cells for divergence core mean
+    flow_sub_windows: int = 2      # Split 10 ms stride into 2x5 ms causal SAE sub-windows
     focal_length_px: float = FOCAL_LENGTH_PX
 
 
@@ -338,7 +341,9 @@ def run_tier1_pipeline(
     ev_idx = 0
     raw_ema = 0.0
     comp_ema = 0.0
-    flow_alpha = 0.45
+    flow_alpha = cfg.flow_alpha
+    n_sub = max(1, cfg.flow_sub_windows)
+    k_pool = max(4, cfg.flow_pool_k)
 
     for i, t_now in enumerate(eval_times):
         t_start = ev_idx
@@ -347,6 +352,7 @@ def run_tier1_pipeline(
             ev_idx += 1
 
         # Estimate local raw optical flow v_raw strictly from event stream & SAE
+        # Split into causal sub-windows so later events don't overwrite earlier trails
         grid_vx_samples: list[list[list[float]]] = [
             [[] for _ in range(IRIS_GRID_W)] for _ in range(IRIS_GRID_H)
         ]
@@ -354,25 +360,35 @@ def run_tier1_pipeline(
             [[] for _ in range(IRIS_GRID_W)] for _ in range(IRIS_GRID_H)
         ]
         if ev_idx > t_start:
-            _estimate_local_flow_from_sae(
-                stream.x[t_start:ev_idx],
-                stream.y[t_start:ev_idx],
-                ev_t_all[t_start:ev_idx],
-                stream.p[t_start:ev_idx],
-                t_sae_pos,
-                t_sae_neg,
-                grid_vx_samples,
-                grid_vy_samples,
-                cfg.tau_sae_s,
-            )
+            edges = np.linspace(t_start, ev_idx, n_sub + 1, dtype=np.int64)
+            for s_i in range(n_sub):
+                a_i = int(edges[s_i])
+                b_i = int(edges[s_i + 1])
+                if b_i > a_i:
+                    _estimate_local_flow_from_sae(
+                        stream.x[a_i:b_i],
+                        stream.y[a_i:b_i],
+                        ev_t_all[a_i:b_i],
+                        stream.p[a_i:b_i],
+                        t_sae_pos,
+                        t_sae_neg,
+                        grid_vx_samples,
+                        grid_vy_samples,
+                        cfg.tau_sae_s,
+                    )
 
         # Robust per-cell median velocity update (rejects cross-feature jumps)
         for gy in range(IRIS_GRID_H):
             for gx in range(IRIS_GRID_W):
                 xs_s = grid_vx_samples[gy][gx]
-                if len(xs_s) >= 2:
-                    mx = float(np.median(xs_s))
-                    my = float(np.median(grid_vy_samples[gy][gx]))
+                n_s = len(xs_s)
+                if n_s >= 2:
+                    xs_s.sort()
+                    ys_s = grid_vy_samples[gy][gx]
+                    ys_s.sort()
+                    mid = n_s >> 1
+                    mx = 0.5 * (xs_s[mid - 1] + xs_s[mid]) if (n_s & 1) == 0 else xs_s[mid]
+                    my = 0.5 * (ys_s[mid - 1] + ys_s[mid]) if (n_s & 1) == 0 else ys_s[mid]
                     if not flow_init[gy, gx]:
                         v_raw_x[gy, gx] = mx
                         v_raw_y[gy, gx] = my
@@ -411,10 +427,10 @@ def run_tier1_pipeline(
 
         raw_vals = div_raw_map[active_mask]
         comp_vals = div_comp_map[active_mask]
-        if t_now >= 0.025 and raw_vals.size >= 10:
-            # Top-10 cell mean captures the coherent core of any looming region
+        if t_now >= 0.025 and raw_vals.size >= k_pool:
+            # Top-k cell mean captures the coherent core of any looming region
             # without being diluted by the large background or spiked by 1 cell.
-            k_top = min(10, raw_vals.size)
+            k_top = min(k_pool, raw_vals.size)
             raw_inst = float(np.mean(np.partition(raw_vals, -k_top)[-k_top:]))
             comp_inst = float(np.mean(np.partition(comp_vals, -k_top)[-k_top:]))
             raw_ema = (1.0 - cfg.smooth_alpha) * raw_ema + cfg.smooth_alpha * max(0.0, raw_inst)

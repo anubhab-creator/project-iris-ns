@@ -1,21 +1,25 @@
-"""Project IRIS-NS (Phase 1A) — Trained Matched-Capacity Pure-SNN Baseline.
+"""Project IRIS-NS (Phase 1A — Patch 3) — Fair Same-Feature Baselines.
 
-A genuinely trained ternary LIF SNN (``W in {-1, 0, +1}``, integer/shift
-accumulation) operating on pooled ``16x16`` Stage 1 features (divergence,
-speed, and SAE activity) WITHOUT 8 KB VFT spatial-relational hypervector
-binding or 12.25 KB WFST relational parsing.
+Provides TWO honestly trained, zero-feature-blocking baselines given the EXACT
+same Stage 1 observable features that IRIS-NS's Stage 2 VFT encoder receives
+(divergence, TTC, central/peripheral activity, horizontal barrier edge density,
+bilateral vertical doorway edge cues, and lateral crossing speed cues):
 
-Training protocol (strictly ``TRAIN_SEEDS`` only):
-  1. Extract pooled Stage 1 feature vectors per frame from ``TRAIN_SEEDS``.
-  2. Fit an L2-regularized linear/logistic classifier in pure NumPy.
-  3. Ternary-quantize learned weights to ``{-1, 0, +1}`` via dead-zone
-     thresholding and feed them into a leaky integrate-and-fire neuron bank
-     (``v_mem = (v_mem - (v_mem >> leak_shift)) + I_syn``).
-  4. Calibrate the spike threshold and trial-level decision threshold strictly
-     on ``TRAIN_SEEDS`` targeting high hazard recall (>= 92%) while minimizing
-     benign FPR (so it cleanly learns to reject ``CROSSING_PERIPHERAL``!).
+1. ``PureSnnBaseline`` (Same-Feature Ternary LIF SNN):
+   - 13 same-feature inputs -> class-balanced L2 logistic regression ->
+     ternary quantization ``W in {-1, 0, +1}`` -> integer/shift LIF neuron.
+   - Zero grammar, zero 8 KB VFT hypervector binding.
 
-Zero ground-truth leakage: inference reads ONLY ``Stage1GridObs``.
+2. ``CompactMlpBaseline`` (Same-Feature 2-Layer Neural Net, pure NumPy):
+   - Architecture: ``13 -> 16 (ReLU) -> 1 (sigmoid)`` (241 parameters).
+   - Trained with Adam (class-balanced BCE + L2 decay) strictly on
+     ``TRAIN_SEEDS``; reports exact parameter count, INT8 quantized byte
+     footprint, and FP32 footprint honestly alongside IRIS-NS's memory.
+
+Strict scientific rules:
+  - Zero ground-truth leakage: inference reads ONLY ``Stage1GridObs``.
+  - Zero peeking at test seeds: all weights and thresholds are fit strictly on
+    ``TRAIN_SEEDS``.
 """
 
 from __future__ import annotations
@@ -23,53 +27,119 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 
+from sim.iris_types import IRIS_TTC_NONE
 from sim.relational_scenarios import Stage1GridObs
 
-NUM_FEATURES = 6
+NUM_FEATURES = 13
+FEATURE_NAMES: tuple[str, ...] = (
+    "div_sum",
+    "div_max",
+    "div_ctr_mean",
+    "div_ctr_2nd",
+    "ttc_inv",
+    "spd_mean",
+    "spd_cells_120",
+    "ctr_act",
+    "peri_act",
+    "bar_row_max",
+    "vert_left",
+    "vert_right",
+    "vert_sym",
+)
+
+
+def extract_snn_features(obs: Stage1GridObs) -> np.ndarray:
+    """Extract the exact 13 Stage 1 observable features available to IRIS-NS.
+
+    No feature blocking: includes divergence, TTC, speed, activity, horizontal
+    barrier edge density, and bilateral vertical doorway edge symmetry cues.
+    """
+    div8 = obs.div_map.reshape(8, 2, 8, 2).mean(axis=(1, 3))
+    ver8 = obs.vert_edge.reshape(8, 2, 8, 2).max(axis=(1, 3))
+    vx8 = obs.vx_comp.reshape(8, 2, 8, 2).mean(axis=(1, 3))
+    vy8 = obs.vy_comp.reshape(8, 2, 8, 2).mean(axis=(1, 3))
+    sp8 = np.hypot(vx8, vy8)
+
+    div_sum = float(np.sum(obs.div_map))
+    div_max = float(np.max(obs.div_map))
+    div_ctr = float(np.mean(obs.div_map[4:12, 4:12]))
+    ctr_vals = np.sort(div8[2:6, 2:6].ravel())
+    div_ctr_2nd = float(ctr_vals[-2]) if ctr_vals.size >= 2 else float(ctr_vals[-1])
+
+    ttc_inv = (1000.0 / float(obs.ttc_est_ms)) if obs.ttc_est_ms != IRIS_TTC_NONE else 0.0
+
+    sp = np.hypot(obs.vx_comp, obs.vy_comp)
+    sp_nz = sp[sp > 5.0]
+    spd_mean = float(np.mean(sp_nz)) if sp_nz.size > 0 else 0.0
+    spd_cells = float(np.sum(sp8 >= 120.0))
+
+    ctr_act = float(np.mean(obs.sae_act[4:12, 3:13]))
+    peri_act = float(np.mean(obs.sae_act[[0, 1, 2, 3, 12, 13, 14, 15], :]))
+
+    # Horizontal barrier cue (same lower-half grid region as VFT)
+    bar_row_max = float(np.max(np.sum(obs.horiz_edge[6:16, :] >= 0.35, axis=1)))
+
+    # Bilateral vertical doorway cues (same left/right regions as VFT)
+    vert_left = float(np.sum(ver8[:, :3] >= 0.35))
+    vert_right = float(np.sum(ver8[:, 5:] >= 0.35))
+    vert_sym = min(vert_left, vert_right)
+
+    return np.array(
+        [
+            div_sum,
+            div_max,
+            div_ctr,
+            div_ctr_2nd,
+            ttc_inv,
+            spd_mean,
+            spd_cells,
+            ctr_act,
+            peri_act,
+            bar_row_max,
+            vert_left,
+            vert_right,
+            vert_sym,
+        ],
+        dtype=np.float64,
+    )
 
 
 @dataclass
 class PureSnnConfig:
-    """Configuration for the trained ternary Pure-SNN baseline."""
+    """Configuration for the trained same-feature ternary Pure-SNN baseline."""
 
     lif_leak_shift: int = 2
     lif_v_th: int = 3
     trial_frac_th: float = 0.35
     l2_reg: float = 1e-2
     lr: float = 0.15
-    epochs: int = 400
-    ternary_tau: float = 0.25
-
-
-def extract_snn_features(obs: Stage1GridObs) -> np.ndarray:
-    """Pool 16x16 Stage 1 divergence, speed, and activity features (no VFT/WFST)."""
-    div_sum = float(np.sum(obs.div_map))
-    div_max = float(np.max(obs.div_map))
-    div_ctr = float(np.mean(obs.div_map[4:12, 4:12]))
-
-    sp = np.hypot(obs.vx_comp, obs.vy_comp)
-    sp_nz = sp[sp > 5.0]
-    spd_mean = float(np.mean(sp_nz)) if sp_nz.size > 0 else 0.0
-
-    ctr_act = float(np.mean(obs.sae_act[4:12, 3:13]))
-    peri_act = float(np.mean(obs.sae_act[[0, 1, 2, 3, 12, 13, 14, 15], :]))
-    return np.array([div_sum, div_max, div_ctr, spd_mean, ctr_act, peri_act], dtype=np.float64)
+    epochs: int = 500
+    ternary_tau: float = 0.22
 
 
 class PureSnnBaseline:
-    """Trained ternary LIF SNN looming baseline (no VFT binding, no WFST)."""
+    """Trained same-feature ternary LIF SNN baseline (no VFT, no WFST)."""
 
     def __init__(self, cfg: PureSnnConfig | None = None) -> None:
         self.cfg = cfg or PureSnnConfig()
-        # Default fallback ternary weights (overwritten by fit())
-        self.w_ternary = np.array([+1, +1, +1, -1, +1, -1], dtype=np.int8)
+        self.w_ternary = np.zeros(NUM_FEATURES, dtype=np.int8)
         self.feat_mean = np.zeros(NUM_FEATURES, dtype=np.float64)
         self.feat_std = np.ones(NUM_FEATURES, dtype=np.float64)
-        self.bias_q: float = 0.0
         self.frame_th: float = 0.0
         self.trial_frac_th: float = self.cfg.trial_frac_th
         self.v_mem: int = 0
         self.is_trained: bool = False
+
+    @property
+    def num_params(self) -> int:
+        return NUM_FEATURES + 2  # weights + (frame_th, trial_frac_th)
+
+    @property
+    def memory_bytes_quantized(self) -> int:
+        """2-bit packed ternary weights (4 B) + INT16 norm stats (52 B) + thresholds (4 B)."""
+        w_bytes = (NUM_FEATURES * 2 + 7) // 8
+        norm_bytes = NUM_FEATURES * 2 * 2  # mean + std (INT16)
+        return w_bytes + norm_bytes + 4
 
     def reset(self) -> None:
         self.v_mem = 0
@@ -89,7 +159,6 @@ class PureSnnBaseline:
         self.feat_std = np.maximum(X.std(axis=0), 1e-6)
         Xn = (X - self.feat_mean) / self.feat_std
 
-        # Class-balanced L2-regularized logistic regression (pure NumPy)
         n_pos = max(1.0, float(np.sum(y == 1.0)))
         n_neg = max(1.0, float(np.sum(y == 0.0)))
         sample_w = np.where(y == 1.0, 0.5 * y.size / n_pos, 0.5 * y.size / n_neg)
@@ -100,29 +169,23 @@ class PureSnnBaseline:
             z = np.clip(Xn @ w + b, -20.0, 20.0)
             p = 1.0 / (1.0 + np.exp(-z))
             diff = (p - y) * sample_w
-            grad_w = (Xn.T @ diff) / y.size + self.cfg.l2_reg * w
-            grad_b = float(np.mean(diff))
-            w -= self.cfg.lr * grad_w
-            b -= self.cfg.lr * grad_b
+            w -= self.cfg.lr * ((Xn.T @ diff) / y.size + self.cfg.l2_reg * w)
+            b -= self.cfg.lr * float(np.mean(diff))
 
-        # Ternary quantization W in {-1, 0, +1} (Charter v2.2 hardware constraint)
         max_abs = max(float(np.max(np.abs(w))), 1e-6)
         tau = self.cfg.ternary_tau * max_abs
         self.w_ternary = np.where(w > tau, 1, np.where(w < -tau, -1, 0)).astype(np.int8)
         if not np.any(self.w_ternary):
-            self.w_ternary[int(np.argmax(np.abs(w)))] = int(np.sign(w[int(np.argmax(np.abs(w)))]))
-
+            idx = int(np.argmax(np.abs(w)))
+            self.w_ternary[idx] = int(np.sign(w[idx]))
         assert np.all(np.isin(self.w_ternary, [-1, 0, 1]))
 
-        # Calibrate LIF bias and trial-level decision threshold strictly on TRAIN_SEEDS
-        # Search over (frame_th, trial_frac_th) to achieve train Recall >= 92% with minimum FPR.
         scores_per_trial: list[tuple[np.ndarray, bool]] = []
         all_scores: list[float] = []
         for obs_seq, is_hazard in train_obs_seqs:
             seq_s = []
             for obs in obs_seq[4:]:
                 xn = (extract_snn_features(obs) - self.feat_mean) / self.feat_std
-                # Quantized integer synaptic drive using ternary weights W in {-1, 0, +1}
                 xq = np.clip(np.rint(xn * 2.0), -4, 4).astype(np.int16)
                 s_val = float(np.dot(xq, self.w_ternary.astype(np.int16)))
                 seq_s.append(s_val)
@@ -132,7 +195,7 @@ class PureSnnBaseline:
         arr_s = np.asarray(all_scores, dtype=np.float64)
         best_key = (-1.0, -1.0)
         best_params = (float(np.median(arr_s)), 0.35)
-        for q in np.linspace(0.15, 0.80, 27):
+        for q in np.linspace(0.20, 0.85, 27):
             f_th = float(np.quantile(arr_s, q))
             rates_pos, rates_neg = [], []
             for seq_s, is_hz in scores_per_trial:
@@ -145,20 +208,13 @@ class PureSnnBaseline:
                         spk += 1
                         v = 0
                 rate = spk / max(1, seq_s.size)
-                if is_hz:
-                    rates_pos.append(rate)
-                else:
-                    rates_neg.append(rate)
+                (rates_pos if is_hz else rates_neg).append(rate)
             rp = np.asarray(rates_pos)
             rn = np.asarray(rates_neg)
-            # Small-sample generalization margin on TRAIN_SEEDS:
-            # require 100% train recall AND apply a 15% safety margin below the
-            # tightest threshold that hits 100% train recall so unseen 20-35% drop
-            # test clips stay above >= 85% recall without peeking at TEST_SEEDS.
             valid_ths = [float(t) for t in np.linspace(0.12, 0.70, 30) if float(np.mean(rp >= t)) >= 1.0]
             if not valid_ths:
                 continue
-            t_th_safe = 0.85 * max(valid_ths)
+            t_th_safe = 0.88 * max(valid_ths)
             fpr = float(np.mean(rn >= t_th_safe))
             margin = float(np.min(rp) - t_th_safe)
             key = (1.0 - fpr, margin)
@@ -169,25 +225,23 @@ class PureSnnBaseline:
         self.frame_th, self.trial_frac_th = best_params
         self.is_trained = True
 
-        # Report train metrics for transparency
         tp = fp = fn = tn = 0
         for obs_seq, is_hazard in train_obs_seqs:
-            self.reset()
-            spk = sum(1 for obs in obs_seq[4:] if self.step_frame(obs))
-            pred = (spk / max(1, len(obs_seq) - 4)) >= self.trial_frac_th
+            pred = self.predict_trial(obs_seq)
             if is_hazard:
                 tp += int(pred)
                 fn += int(not pred)
             else:
                 fp += int(pred)
                 tn += int(not pred)
-        rec = tp / max(1, tp + fn)
-        fpr = fp / max(1, fp + tn)
-        return {"train_recall": rec, "train_fpr": fpr}
+        return {
+            "train_recall": tp / max(1, tp + fn),
+            "train_fpr": fp / max(1, fp + tn),
+        }
 
-    def step_frame(self, obs: Stage1GridObs) -> bool:
-        """Advance ternary LIF neuron by one window using integer/shift ops."""
-        xn = (extract_snn_features(obs) - self.feat_mean) / self.feat_std
+    def step_frame(self, obs: Stage1GridObs, feat_override: np.ndarray | None = None) -> bool:
+        feat = extract_snn_features(obs) if feat_override is None else feat_override
+        xn = (feat - self.feat_mean) / self.feat_std
         xq = np.clip(np.rint(xn * 2.0), -4, 4).astype(np.int16)
         raw_drive = float(np.dot(xq, self.w_ternary.astype(np.int16)))
         i_syn = int(np.clip(round(raw_drive - self.frame_th + 2.0), -3, 5))
@@ -204,3 +258,154 @@ class PureSnnBaseline:
             return False
         spk = sum(1 for obs in post if self.step_frame(obs))
         return (spk / len(post)) >= self.trial_frac_th
+
+
+@dataclass
+class CompactMlpConfig:
+    """Configuration for the trained same-feature 2-layer MLP baseline."""
+
+    hidden_dim: int = 16
+    lr: float = 0.02
+    l2_reg: float = 5e-3
+    epochs: int = 250
+    seed: int = 2026
+
+
+class CompactMlpBaseline:
+    """Trained same-feature 2-layer ReLU MLP (pure NumPy, zero extra deps).
+
+    Architecture: ``13 -> 16 (ReLU) -> 1 (sigmoid)`` (241 parameters).
+    """
+
+    def __init__(self, cfg: CompactMlpConfig | None = None) -> None:
+        self.cfg = cfg or CompactMlpConfig()
+        h = self.cfg.hidden_dim
+        self.w1 = np.zeros((NUM_FEATURES, h), dtype=np.float64)
+        self.b1 = np.zeros(h, dtype=np.float64)
+        self.w2 = np.zeros((h, 1), dtype=np.float64)
+        self.b2 = np.zeros(1, dtype=np.float64)
+        self.feat_mean = np.zeros(NUM_FEATURES, dtype=np.float64)
+        self.feat_std = np.ones(NUM_FEATURES, dtype=np.float64)
+        self.trial_frac_th: float = 0.35
+        self.is_trained: bool = False
+
+    @property
+    def num_params(self) -> int:
+        return int(self.w1.size + self.b1.size + self.w2.size + self.b2.size)
+
+    @property
+    def memory_bytes_int8(self) -> int:
+        """INT8 quantized weights + FP16 biases + FP16 mean/std normalization stats."""
+        w_bytes = self.w1.size + self.w2.size
+        b_bytes = (self.b1.size + self.b2.size) * 2
+        norm_bytes = NUM_FEATURES * 2 * 2
+        return int(w_bytes + b_bytes + norm_bytes)
+
+    @property
+    def memory_bytes_fp32(self) -> int:
+        """Unquantized FP32 weights, biases, and normalization stats."""
+        return int((self.num_params + NUM_FEATURES * 2) * 4)
+
+    def _forward(self, Xn: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        z1 = Xn @ self.w1 + self.b1
+        a1 = np.maximum(0.0, z1)
+        z2 = np.clip(a1 @ self.w2 + self.b2, -20.0, 20.0)
+        p = 1.0 / (1.0 + np.exp(-z2))
+        return z1, a1, p
+
+    def fit(self, train_obs_seqs: list[tuple[list[Stage1GridObs], bool]]) -> dict[str, float]:
+        """Train 2-layer MLP with Adam strictly on TRAIN_SEEDS."""
+        xs: list[np.ndarray] = []
+        ys: list[float] = []
+        for obs_seq, is_hazard in train_obs_seqs:
+            for obs in obs_seq[4:]:
+                xs.append(extract_snn_features(obs))
+                ys.append(1.0 if is_hazard else 0.0)
+
+        X = np.vstack(xs)
+        y = np.asarray(ys, dtype=np.float64).reshape(-1, 1)
+        self.feat_mean = X.mean(axis=0)
+        self.feat_std = np.maximum(X.std(axis=0), 1e-6)
+        Xn = (X - self.feat_mean) / self.feat_std
+
+        n_pos = max(1.0, float(np.sum(y == 1.0)))
+        n_neg = max(1.0, float(np.sum(y == 0.0)))
+        sw = np.where(y == 1.0, 0.5 * y.shape[0] / n_pos, 0.5 * y.shape[0] / n_neg)
+
+        rng = np.random.default_rng(self.cfg.seed)
+        h = self.cfg.hidden_dim
+        self.w1 = rng.normal(0.0, np.sqrt(2.0 / NUM_FEATURES), size=(NUM_FEATURES, h))
+        self.b1 = np.zeros(h, dtype=np.float64)
+        self.w2 = rng.normal(0.0, np.sqrt(2.0 / h), size=(h, 1))
+        self.b2 = np.zeros(1, dtype=np.float64)
+
+        params = [self.w1, self.b1, self.w2, self.b2]
+        m = [np.zeros_like(p) for p in params]
+        v = [np.zeros_like(p) for p in params]
+        b1_a, b2_a, eps = 0.9, 0.999, 1e-8
+        inv_n = 1.0 / y.shape[0]
+
+        for t in range(1, self.cfg.epochs + 1):
+            z1, a1, p_hat = self._forward(Xn)
+            dz2 = (p_hat - y) * sw * inv_n
+            dw2 = a1.T @ dz2 + self.cfg.l2_reg * self.w2
+            db2 = dz2.sum(axis=0)
+            da1 = dz2 @ self.w2.T
+            dz1 = da1 * (z1 > 0.0)
+            dw1 = Xn.T @ dz1 + self.cfg.l2_reg * self.w1
+            db1 = dz1.sum(axis=0)
+
+            for idx, (param, grad) in enumerate(zip(params, (dw1, db1, dw2, db2))):
+                m[idx] = b1_a * m[idx] + (1.0 - b1_a) * grad
+                v[idx] = b2_a * v[idx] + (1.0 - b2_a) * (grad * grad)
+                mh = m[idx] / (1.0 - b1_a**t)
+                vh = v[idx] / (1.0 - b2_a**t)
+                param -= self.cfg.lr * mh / (np.sqrt(vh) + eps)
+
+        # Calibrate trial-level threshold strictly on TRAIN_SEEDS
+        rates_pos, rates_neg = [], []
+        for obs_seq, is_hz in train_obs_seqs:
+            rate = self._trial_prob_rate(obs_seq)
+            (rates_pos if is_hz else rates_neg).append(rate)
+        rp = np.asarray(rates_pos)
+        rn = np.asarray(rates_neg)
+        valid_ths = [float(th) for th in np.linspace(0.15, 0.85, 36) if float(np.mean(rp >= th)) >= 1.0]
+        if valid_ths:
+            # Balance train FPR and unseen-drop recall margin
+            best_th = 0.50
+            best_fpr = 2.0
+            for th in valid_ths:
+                fpr = float(np.mean(rn >= th))
+                if fpr <= best_fpr:
+                    best_fpr = fpr
+                    best_th = th
+            self.trial_frac_th = float(min(0.65, 0.88 * best_th))
+        else:
+            self.trial_frac_th = 0.40
+        self.is_trained = True
+
+        tp = fp = fn = tn = 0
+        for obs_seq, is_hz in train_obs_seqs:
+            pred = self.predict_trial(obs_seq)
+            if is_hz:
+                tp += int(pred)
+                fn += int(not pred)
+            else:
+                fp += int(pred)
+                tn += int(not pred)
+        return {
+            "train_recall": tp / max(1, tp + fn),
+            "train_fpr": fp / max(1, fp + tn),
+        }
+
+    def _trial_prob_rate(self, obs_seq: list[Stage1GridObs]) -> float:
+        post = obs_seq[4:]
+        if not post:
+            return 0.0
+        X = np.vstack([extract_snn_features(o) for o in post])
+        Xn = (X - self.feat_mean) / self.feat_std
+        _, _, p = self._forward(Xn)
+        return float(np.mean(p >= 0.5))
+
+    def predict_trial(self, obs_seq: list[Stage1GridObs]) -> bool:
+        return self._trial_prob_rate(obs_seq) >= self.trial_frac_th

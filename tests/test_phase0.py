@@ -151,3 +151,27 @@ def test_looming_with_rotation_ttc_accuracy() -> None:
     for tok in res.tokens[:5]:
         assert len(tok.pack()) == 8
         assert SceneToken.unpack(tok.pack()) == tok
+
+
+def test_phase0_10seed_statistical_robustness() -> None:
+    """Verify Phase 0 clears clutter rejection & TTC MAE across 10 fresh seeds."""
+    cfg = Tier1Config()
+    seeds = tuple(range(200, 210))
+    rejs: list[float] = []
+    maes: list[float] = []
+    for sd in seeds:
+        r_ht = run_tier1_pipeline(generate_scenario("head_turn_only", duration_s=1.0, seed=sd), cfg)
+        r_lm = run_tier1_pipeline(generate_scenario("looming_with_rotation", duration_s=1.0, seed=sd), cfg)
+        rejs.append(r_ht.rejection_rate)
+        assert r_lm.ttc_mae_pct is not None, f"Seed {sd} produced no TTC estimates"
+        maes.append(r_lm.ttc_mae_pct)
+
+    mean_rej = sum(rejs) / len(rejs)
+    mean_mae = sum(maes) / len(maes)
+    rej_pass = sum(1 for r in rejs if r >= 0.85)
+    mae_pass = sum(1 for m in maes if m < 15.0)
+
+    assert mean_rej >= 0.90, f"Mean rejection {mean_rej*100:.1f}% < 90%"
+    assert mean_mae < 13.0, f"Mean TTC MAE {mean_mae:.2f}% >= 13%"
+    assert rej_pass >= 9, f"Expected >= 9/10 seeds >= 85% rejection, got {rej_pass}/10 ({rejs})"
+    assert mae_pass >= 9, f"Expected >= 9/10 seeds < 15% TTC MAE, got {mae_pass}/10 ({maes})"
