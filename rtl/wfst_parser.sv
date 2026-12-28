@@ -602,9 +602,9 @@ module wfst_parser #(
     //   3. Zero deadlock / stall-freedom (stall_error_cnt == 0 for all t >= 0)
     //   4. Beam bounds (active entries <= BEAM_K, all state IDs < 10 < 128)
     localparam logic [7:0] F_NUM_STATES = 8'd10;
-    localparam logic [4:0] F_EDGE_MAX   = 5'd13;
-    localparam logic [7:0] F_HYP_MAX    = 8'd32; // 2 + 2*13 + 1 + 3
-    localparam logic [7:0] F_WCET_MAX   = 8'd132;
+    localparam logic [4:0] F_EDGE_MAX   = 5'd14;
+    localparam logic [7:0] F_HYP_MAX    = 8'd34; // 2 + 2*14 + 1 + 3
+    localparam logic [7:0] F_WCET_MAX   = 8'd140;
 
     reg        f_past_valid  = 1'b0;
     reg [15:0] f_busy_cycles = 16'd0;
@@ -650,7 +650,7 @@ module wfst_parser #(
                           + {2'b00, beam_valid[3]};
 
     wire [1:0] f_rem_hyps = (h_idx < 3'd4) ? (2'd3 - h_idx[1:0]) : 2'd0;
-    wire [7:0] f_hyp_tail = {1'b0, f_rem_hyps, 5'd0}; // f_rem_hyps * 32
+    wire [7:0] f_hyp_tail = {1'b0, f_rem_hyps, 5'd0} + {5'd0, f_rem_hyps, 1'b0}; // f_rem_hyps * 34
     wire [4:0] f_rem_edges = (edge_cnt > edge_idx) ? (edge_cnt - edge_idx) : 5'd0;
     wire [4:0] f_rem_edges_m1 = (f_rem_edges > 5'd0) ? (f_rem_edges - 5'd1) : 5'd0;
     wire [7:0] f_ins_b = matched_exact ? 8'd0 : 8'd3;
@@ -660,9 +660,9 @@ module wfst_parser #(
     always @* begin
         case (fsm)
             ST_IDLE:       f_rem = 8'd0;
-            ST_EXPIRE:     f_rem = 8'd131;
-            ST_FETCH_OFF:  f_rem = (h_idx >= 3'd4) ? 8'd2 : (f_hyp_tail + 8'd34);
-            ST_WAIT_OFF:   f_rem = f_hyp_tail + 8'd33;
+            ST_EXPIRE:     f_rem = 8'd139;
+            ST_FETCH_OFF:  f_rem = (h_idx >= 3'd4) ? 8'd2 : (f_hyp_tail + 8'd36);
+            ST_WAIT_OFF:   f_rem = f_hyp_tail + 8'd35;
             ST_SCAN_REQ:   f_rem = f_hyp_tail + {2'd0, f_rem_edges, 1'b0} + f_ins_b + 8'd3;
             ST_SCAN_EVAL:  f_rem = f_hyp_tail + {2'd0, f_rem_edges, 1'b0} + f_ins_b + 8'd2;
             ST_APPLY_SKIP: f_rem = f_hyp_tail + f_ins_b + 8'd3;
@@ -670,7 +670,7 @@ module wfst_parser #(
             ST_INS_RANK:   f_rem = ins_ret_next_hyp ? (f_hyp_tail + 8'd4) : (f_hyp_tail + {2'd0, f_rem_edges_m1, 1'b0} + 8'd5);
             ST_INS_WR:     f_rem = ins_ret_next_hyp ? (f_hyp_tail + 8'd3) : (f_hyp_tail + {2'd0, f_rem_edges_m1, 1'b0} + 8'd4);
             ST_NORM_EMIT:  f_rem = 8'd1;
-            default:       f_rem = 8'd132;
+            default:       f_rem = 8'd140;
         endcase
     end
 

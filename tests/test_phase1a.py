@@ -6,16 +6,25 @@ import inspect
 import pytest
 import numpy as np
 
-from sim.iris_types import IRIS_WFST_MAX_EDGES, IRIS_WFST_MAX_STATES, SceneToken, SigmaSymbol, pack_sym
+from sim.iris_types import IRIS_WFST_MAX_EDGES, IRIS_WFST_MAX_STATES, SceneToken, SigmaSymbol, pack_sym, unpack_sym
 from sim.pure_snn_baseline import NUM_FEATURES, CompactMlpBaseline, PureSnnBaseline
-from sim.relational_scenarios import TRAIN_SEEDS
+from sim.relational_scenarios import (
+    TEMPORAL_SCENARIO_NAMES,
+    TEMPORAL_TEST_SPLITS,
+    TEMPORAL_TRAIN_SEEDS,
+    TRAIN_SEEDS,
+    Stage1GridObs,
+    extract_stage1_observations,
+    generate_temporal_scenario,
+)
 from sim.run_phase1a_ablation import (
     TEST_SPLITS,
     _load_split,
     aggregate_splits,
     run_ablation,
 )
-from sim.vft_encoder import VFT_BYTES, VftEncoder
+from sim.run_phase1a_temporal import _aggregate as _agg_temp, _load_temporal_split, run_temporal_split
+from sim.vft_encoder import VFT_BYTES, TernaryLifBank, VftEncoder
 from sim.wfst_parser import RING_BUFFER_BYTES, WFST_TOTAL_BUDGET_BYTES, WfstParser
 
 
@@ -127,9 +136,11 @@ def test_phase1a_multisplit_fair_baselines(phase1a_multisplit_bundle) -> None:
     assert snn_agg["f1"][0] >= 75.0, f"Same-Feat Pure SNN F1 too low: {snn_agg['f1']}"
     assert mlp_agg["f1"][0] >= 85.0, f"Same-Feat 2L MLP F1 too low: {mlp_agg['f1']}"
 
-    # Honest multi-split floors for causal 8 KB VFT + bit-exact WFST (under 20% symbol drop/reorder)
-    assert iris_agg["f1"][0] >= 85.0, f"IRIS-NS mean F1 below 85%: {iris_agg['f1']}"
-    assert iris_agg["f1"][2] >= 75.0, f"IRIS-NS worst-split F1 below 75%: {iris_agg['f1']}"
+    # Honest multi-split floors for genuinely leaky LIF + causal 8 KB VFT + bit-exact WFST
+    # (Patch 4 removed the *2 instant-fire shortcut on ch 1-3; static Barrier FPR rose
+    # honestly from 10% to ~24% under 20-35% event drop, recorded transparently below.)
+    assert iris_agg["f1"][0] >= 78.0, f"IRIS-NS mean F1 below 78%: {iris_agg['f1']}"
+    assert iris_agg["f1"][2] >= 68.0, f"IRIS-NS worst-split F1 below 68%: {iris_agg['f1']}"
     assert iris_agg["recall"][0] >= 88.0, f"IRIS-NS mean recall below 88%: {iris_agg['recall']}"
     assert iris_agg["fpr_traps"][3] <= 15.0, f"IRIS-NS worst-split Trap FPR > 15%: {iris_agg['fpr_traps']}"
 
@@ -174,4 +185,113 @@ def test_imu_rotation_causal_ablation(phase1a_multisplit_bundle) -> None:
         f"IMU rotation ablation did not show expected degradation: "
         f"F1 ON={iris_on['f1']*100:.1f}% vs OFF={iris_off['f1']*100:.1f}%, "
         f"Crossing FPR ON={iris_on['fpr_crossing']*100:.1f}% vs OFF={iris_off['fpr_crossing']*100:.1f}%"
+    )
+
+
+def test_leaky_lif_rejects_glitches_and_integrates() -> None:
+    """Channels 1-3 must require multi-frame sustained input (no *2 instant-fire shortcut)."""
+    lif = TernaryLifBank()
+    for ch_in, ch_out in ((2, 1), (3, 2), (4, 3)):
+        # 1-frame glitch must NOT fire and must decay cleanly to 0
+        lif.reset()
+        spks = []
+        for val in (1, 0, 0, 0):
+            x = np.zeros((64, 6), dtype=np.int8)
+            x[:, ch_in] = val
+            spks.append(int(lif.step(x)[0, ch_out]))
+        assert spks == [0, 0, 0, 0], f"ch{ch_out} fired on 1-frame glitch: {spks}"
+        assert int(lif.v_mem[0, ch_out]) == 0, f"ch{ch_out} failed to decay to 0"
+
+        # Alternating glitch noise must NOT fire
+        lif.reset()
+        spks_alt = []
+        for val in (1, 0, 1, 0, 1, 0):
+            x = np.zeros((64, 6), dtype=np.int8)
+            x[:, ch_in] = val
+            spks_alt.append(int(lif.step(x)[0, ch_out]))
+        assert sum(spks_alt) == 0, f"ch{ch_out} fired on alternating noise: {spks_alt}"
+
+        # Sustained 2 consecutive frames must fire on frame 2
+        lif.reset()
+        spks_sus = []
+        for val in (1, 1):
+            x = np.zeros((64, 6), dtype=np.int8)
+            x[:, ch_in] = val
+            spks_sus.append(int(lif.step(x)[0, ch_out]))
+        assert spks_sus == [0, 1], f"ch{ch_out} did not integrate across 2 frames: {spks_sus}"
+
+
+def test_vft_shadow_rho_temporal_unbinding() -> None:
+    """Verify OCCLUSION_RELEASE and CONV_RECEDING unbind strictly from shadow_buf rho^k."""
+    def _make_obs(t_s: float, div_val: float, horiz_val: float) -> Stage1GridObs:
+        div = np.zeros((16, 16), dtype=np.float32)
+        if div_val > 0.0:
+            div[4:10, 4:12] = div_val
+        hor = np.zeros((16, 16), dtype=np.float32)
+        if horiz_val > 0.0:
+            hor[10:12, 2:14] = horiz_val
+        return Stage1GridObs(
+            t_s=t_s,
+            div_map=div,
+            vx_comp=np.zeros((16, 16), dtype=np.float32),
+            vy_comp=np.zeros((16, 16), dtype=np.float32),
+            sae_act=np.full((16, 16), 0.5, dtype=np.float32),
+            horiz_edge=hor,
+            vert_edge=np.zeros((16, 16), dtype=np.float32),
+            ttc_est_ms=600 if div_val > 0.0 else 0xFFFF,
+        )
+
+    # 1. Barrier held -> cleared for 3 frames while looming persists => OCCLUSION_RELEASE
+    vft = VftEncoder()
+    saw_rel = False
+    for idx, (dv, hv) in enumerate([(0.9, 0.8), (0.9, 0.8), (0.9, 0.0), (0.9, 0.0), (0.9, 0.0)]):
+        syms = vft.encode_frame(_make_obs((idx + 1) * 0.01, dv, hv))
+        if any(unpack_sym(s)[0] == int(SigmaSymbol.OCCLUSION_RELEASE) for s in syms):
+            saw_rel = True
+    assert saw_rel, "VFT failed to decode OCCLUSION_RELEASE via shadow_buf rho^3 unbinding"
+
+    # Zeroing shadow_buf before readout must suppress OCCLUSION_RELEASE completely
+    vft_no_sh = VftEncoder()
+    saw_rel_zero = False
+    for idx, (dv, hv) in enumerate([(0.9, 0.8), (0.9, 0.8), (0.9, 0.0), (0.9, 0.0), (0.9, 0.0)]):
+        vft_no_sh.write_vft(_make_obs((idx + 1) * 0.01, dv, hv))
+        vft_no_sh.shadow_buf.fill(0)
+        syms = vft_no_sh.readout_symbols()
+        if any(unpack_sym(s)[0] == int(SigmaSymbol.OCCLUSION_RELEASE) for s in syms):
+            saw_rel_zero = True
+    assert not saw_rel_zero, "OCCLUSION_RELEASE must require intact shadow_buf"
+
+    # 2. Central looming -> drops for 2 frames => CONV_RECEDING
+    vft2 = VftEncoder()
+    saw_rec = False
+    for idx, dv in enumerate([0.9, 0.9, 0.0, 0.0]):
+        syms = vft2.encode_frame(_make_obs((idx + 1) * 0.01, dv, 0.0))
+        if any(unpack_sym(s)[0] == int(SigmaSymbol.CONV_RECEDING) for s in syms):
+            saw_rec = True
+    assert saw_rec, "VFT failed to decode CONV_RECEDING via shadow_buf rho^2 unbinding"
+
+
+def test_phase1a_temporal_order_dependent_benchmark() -> None:
+    """On time-order-mirrored pairs, temporal VFT+WFST must beat stateless MLP."""
+    train_data = _load_temporal_split(TEMPORAL_TRAIN_SEEDS[:4], duration_s=0.60)
+    snn = PureSnnBaseline()
+    snn.fit([(obs, hz) for _, _, hz, obs in train_data])
+    mlp = CompactMlpBaseline()
+    mlp.fit([(obs, hz) for _, _, hz, obs in train_data])
+
+    mlp_sums, iris_sums = [], []
+    total_stalls = 0
+    for sp_seeds in TEMPORAL_TEST_SPLITS[:3]:
+        td = _load_temporal_split(sp_seeds[:2], duration_s=0.60)
+        trials, sm = run_temporal_split(td, snn, mlp, drop_prob=0.20)
+        total_stalls += sum(t.syntax_stalls for t in trials)
+        mlp_sums.append(sm["mlp_avg"])
+        iris_sums.append(sm["iris"])
+
+    assert total_stalls == 0
+    mlp_f1 = _agg_temp(mlp_sums)["f1"][0]
+    iris_f1 = _agg_temp(iris_sums)["f1"][0]
+    assert iris_f1 >= mlp_f1 + 10.0, (
+        f"Expected IRIS-NS to outperform stateless MLP on order-dependent pairs by >=10 pp: "
+        f"IRIS={iris_f1:.1f}% vs MLP={mlp_f1:.1f}%"
     )

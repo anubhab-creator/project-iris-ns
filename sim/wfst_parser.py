@@ -236,9 +236,10 @@ class WfstParser:
         add(S_LOOM_SEEN, int(SigmaSymbol.SECTOR_CENTER), S_LOOM_CENTER, pred=int(PredicateId.LOOMING_IN_LANE), urg=10, cost=5)
         for s in loom_syms:
             add(S_LOOM_SEEN, s, S_LOOM_SEEN, cost=4)
-        # Veto cues (order-invariant: barrier or bilateral doorway may follow looming)
+        # Veto cues (order-invariant: barrier, bilateral doorway, or retreating divergence)
         add(S_LOOM_SEEN, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
         add(S_LOOM_SEEN, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
+        add(S_LOOM_SEEN, int(SigmaSymbol.CONV_RECEDING), S_IDLE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
         add(S_LOOM_SEEN, int(SigmaSymbol.LANE_BOUNDARY_L), S_DOORWAY_L, cost=3)
         add(S_LOOM_SEEN, int(SigmaSymbol.LANE_BOUNDARY_R), S_DOORWAY_R, cost=3)
         for ts in ttc_syms:
@@ -247,6 +248,7 @@ class WfstParser:
         # --- From S_LOOM_CENTER ---
         add(S_LOOM_CENTER, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
         add(S_LOOM_CENTER, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
+        add(S_LOOM_CENTER, int(SigmaSymbol.CONV_RECEDING), S_IDLE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
         add(S_LOOM_CENTER, int(SigmaSymbol.LANE_BOUNDARY_L), S_DOORWAY_L, cost=2)
         add(S_LOOM_CENTER, int(SigmaSymbol.LANE_BOUNDARY_R), S_DOORWAY_R, cost=2)
         for ts in ttc_syms:
@@ -254,13 +256,15 @@ class WfstParser:
         for s in loom_syms:
             add(S_LOOM_CENTER, s, S_LOOM_CONFIRM, pred=int(PredicateId.LOOMING_IN_LANE), urg=12, cost=5, emit=True)
 
-        # --- Barrier-occluded safe state (suppresses looming) ---
+        # --- Barrier-occluded safe state (suppresses looming until OCCLUSION_RELEASE) ---
         add(S_BARRIER_SEEN, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
         add(S_BARRIER_SEEN, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
+        add(S_BARRIER_SEEN, int(SigmaSymbol.OCCLUSION_RELEASE), S_LOOM_SEEN, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=10, cost=3, emit=False)
         for s in loom_syms:
             add(S_BARRIER_SEEN, s, S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=3, emit=True)
         add(S_BARRIER_SAFE, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
         add(S_BARRIER_SAFE, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
+        add(S_BARRIER_SAFE, int(SigmaSymbol.OCCLUSION_RELEASE), S_LOOM_SEEN, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=10, cost=3, emit=False)
 
         # --- Bilateral doorway safe state (suppresses looming) ---
         add(S_DOORWAY_L, int(SigmaSymbol.LANE_BOUNDARY_R), S_DOORWAY_SAFE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
@@ -268,9 +272,10 @@ class WfstParser:
         add(S_DOORWAY_SAFE, int(SigmaSymbol.LANE_BOUNDARY_L), S_DOORWAY_SAFE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
         add(S_DOORWAY_SAFE, int(SigmaSymbol.LANE_BOUNDARY_R), S_DOORWAY_SAFE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
 
-        # --- From S_LOOM_CONFIRM (veto override if barrier/doorway arrives) ---
+        # --- From S_LOOM_CONFIRM (veto override if barrier/doorway/retreat arrives) ---
         add(S_LOOM_CONFIRM, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
         add(S_LOOM_CONFIRM, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
+        add(S_LOOM_CONFIRM, int(SigmaSymbol.CONV_RECEDING), S_IDLE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
         add(S_LOOM_CONFIRM, int(SigmaSymbol.LANE_BOUNDARY_L), S_DOORWAY_L, cost=3)
         add(S_LOOM_CONFIRM, int(SigmaSymbol.LANE_BOUNDARY_R), S_DOORWAY_R, cost=3)
         for s in loom_syms:

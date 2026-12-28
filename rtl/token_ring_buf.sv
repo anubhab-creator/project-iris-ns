@@ -111,7 +111,43 @@ module token_ring_buf #(
     end
 `endif
 
-    // 1-inductive structural invariants (hold across all states & transitions)
+    // Symbolic FIFO data-integrity scoreboard (Dan Gisselquist / SymbiYosys pattern):
+    // Nondeterministically picks ONE written 64-bit token via (* anyseq *) and
+    // tracks its exact slot, value, and distance from rd_ptr across normal pops,
+    // simultaneous read+write, empty-buffer bypass, and overwrite-oldest wraps.
+    (* anyseq *) wire f_select;
+
+    logic                  f_tracked_valid;
+    logic [ADDR_WIDTH-1:0] f_tracked_addr;
+    logic [DATA_WIDTH-1:0] f_tracked_data;
+    logic [ADDR_WIDTH:0]   f_tracked_pos;
+
+    wire [ADDR_WIDTH:0] f_new_pos = fill_count - ((rd_fire || do_overwrite) ? {{ADDR_WIDTH{1'b0}}, 1'b1} : '0);
+    wire                f_tracked_evict = f_tracked_valid && (f_tracked_pos == '0) && (rd_fire || do_overwrite);
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            f_tracked_valid <= 1'b0;
+            f_tracked_addr  <= '0;
+            f_tracked_data  <= '0;
+            f_tracked_pos   <= '0;
+        end else begin
+            if (!f_tracked_valid) begin
+                if (wr_valid && f_select) begin
+                    f_tracked_valid <= 1'b1;
+                    f_tracked_addr  <= wr_ptr;
+                    f_tracked_data  <= wr_data;
+                    f_tracked_pos   <= f_new_pos;
+                end
+            end else if (f_tracked_evict) begin
+                f_tracked_valid <= 1'b0;
+            end else if (rd_fire || do_overwrite) begin
+                f_tracked_pos <= f_tracked_pos - {{ADDR_WIDTH{1'b0}}, 1'b1};
+            end
+        end
+    end
+
+    // 1-inductive structural + data-integrity invariants (all states & transitions)
     always @(posedge clk) begin
         if (rst_n) begin
             assert(fill_count <= DEPTH[ADDR_WIDTH:0]);
@@ -122,16 +158,35 @@ module token_ring_buf #(
             if ((fill_count == '0) || (fill_count == DEPTH[ADDR_WIDTH:0])) begin
                 assert(wr_ptr == rd_ptr);
             end
+
+            // Output data register / write-through bypass matches mem[rd_ptr]
+            if (rd_valid) begin
+                assert(rd_data == mem[rd_ptr]);
+            end
+
+            // Tracked symbolic token preserves exact slot, ordering, and 64-bit value
+            if (f_tracked_valid) begin
+                assert(fill_count != '0);
+                assert(f_tracked_pos < fill_count);
+                assert(f_tracked_addr == ((rd_ptr + f_tracked_pos[ADDR_WIDTH-1:0]) & {ADDR_WIDTH{1'b1}}));
+                assert(mem[f_tracked_addr] == f_tracked_data);
+                if (f_tracked_pos == '0) begin
+                    assert(rd_data == f_tracked_data);
+                end
+            end
         end
     end
 
 `ifdef COVER_RING
-    // Non-vacuity cover checks
+    // Non-vacuity cover checks (including symbolic token write -> read integrity)
     always @(posedge clk) begin
         if (f_past_valid && rst_n) begin
             cover(wr_valid && rd_valid && rd_ready);              // simultaneous read + write
             cover(do_overwrite);                                  // full-buffer overwrite-oldest
             cover(bypass_en && rd_valid && (fill_count == 'd1));  // empty-to-nonempty bypass
+            cover(f_tracked_valid && (f_tracked_pos == '0) && rd_fire && (rd_data == f_tracked_data));
+            cover(f_tracked_valid && (f_tracked_pos == '0) && rd_fire && bypass_en && (rd_data == f_tracked_data));
+            cover(f_tracked_valid && (f_tracked_pos == '0) && do_overwrite);
         end
     end
 `endif

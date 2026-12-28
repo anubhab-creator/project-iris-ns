@@ -92,18 +92,42 @@ jobs:
           fi
           echo "Negative sanity test CONFIRMED: injected stall rejected with rc=$NEG_RC ($((t4 - t3))s)"
 
+          # Negative FIFO data-integrity test: flip 1 bit of rd_data in a temp copy
+          # of token_ring_buf.sv and confirm SymbiYosys FAILS with a counterexample.
+          rm -rf /tmp/neg_ring && mkdir -p /tmp/neg_ring/rtl/formal
+          cp rtl/formal/token_ring_buf.sby /tmp/neg_ring/rtl/formal/
+          python - <<'EOF'
+          from pathlib import Path
+          src = Path("rtl/token_ring_buf.sv").read_text(encoding="utf-8")
+          target = "assign rd_data      = bypass_en ? bypass_data : mem_q;"
+          fault  = "assign rd_data      = (bypass_en ? bypass_data : mem_q) ^ 64'h1; // INJECTED 1-BIT CORRUPTION"
+          assert target in src, "Failed to locate rd_data assign for fault injection"
+          Path("/tmp/neg_ring/rtl/token_ring_buf.sv").write_text(src.replace(target, fault, 1), encoding="utf-8")
+          EOF
+          set +e
+          (cd /tmp/neg_ring && timeout 60 sby -f --prefix out rtl/formal/token_ring_buf.sby prove)
+          NEG_RING_RC=$?
+          set -e
+          t5=$(date +%s)
+          if [ "$NEG_RING_RC" -eq 0 ] || [ -f /tmp/neg_ring/out_prove/PASS ] || [ ! -f /tmp/neg_ring/out_prove/FAIL ]; then
+            echo "ERROR: Negative FIFO corruption test did NOT fail as expected (rc=$NEG_RING_RC)" >&2
+            exit 1
+          fi
+          echo "Negative FIFO test CONFIRMED: 1-bit rd_data corruption rejected with rc=$NEG_RING_RC ($((t5 - t4))s)"
+
           export T_RING=$((t1 - t0))
           export T_WFST=$((t2 - t1))
           export T_TOP=$((t3 - t2))
           export T_NEG=$((t4 - t3))
+          export T_NEG_RING=$((t5 - t4))
           python - <<'EOF'
           import os
           from pathlib import Path
 
           rows = [
-              ("`token_ring_buf`", "`prove` (D=128 k-ind, Z3) + `cover` (D=8, d=16, Z3)", "fill ≤ 128, rd_valid, ptr inv", "token_ring_buf", ("prove", "cover"), os.environ["T_RING"]),
-              ("`wfst_parser`", "`prove` (d=4 k-ind, Z3) + `cover` (d=45, Z3)", "f_rem' < f_rem (0 loops ∀t≥0), WCET ≤ 132 cyc (5.50 µs @ 24 MHz), stalls = 0, beam ≤ 4", "wfst_parser", ("prove", "cover"), os.environ["T_WFST"]),
-              ("`iris_stage3_top`", "`prove` (d=4 k-ind, Z3) + `cover` (d=50, Z3)", "fill ≤ 128, stalls = 0, child WCET ≤ 132 cyc (∀t≥0)", "iris_stage3_top", ("prove", "cover"), os.environ["T_TOP"]),
+              ("`token_ring_buf`", "`prove` (D=128 k-ind, Z3) + `cover` (D=8, d=16, Z3)", "fill ≤ 128, rd_valid, ptr inv, symbolic FIFO 64-bit data integrity", "token_ring_buf", ("prove", "cover"), os.environ["T_RING"]),
+              ("`wfst_parser`", "`prove` (d=4 k-ind, Z3) + `cover` (d=45, Z3)", "f_rem' < f_rem (0 loops ∀t≥0), WCET ≤ 140 cyc (5.83 µs @ 24 MHz), stalls = 0, beam ≤ 4", "wfst_parser", ("prove", "cover"), os.environ["T_WFST"]),
+              ("`iris_stage3_top`", "`prove` (d=4 k-ind, Z3) + `cover` (d=50, Z3)", "fill ≤ 128, FIFO data integrity, stalls = 0, child WCET ≤ 140 cyc (∀t≥0)", "iris_stage3_top", ("prove", "cover"), os.environ["T_TOP"]),
           ]
           lines = [
               "### Formal Verification (`SymbiYosys + Z3`, Unbounded k-Induction)",
@@ -115,6 +139,7 @@ jobs:
               ok = all((Path("build/formal") / f"{base}_{t}" / "PASS").exists() for t in tasks)
               lines.append(f"| {label} | {mode} | {props} | {secs}s | {'PASS' if ok else 'FAIL'} |")
           lines.append(f"| `wfst_parser` (injected stall) | negative `prove` sanity check | Artificial `ST_SCAN_REQ` self-loop MUST fail | {os.environ['T_NEG']}s | FAIL (expected) |")
+          lines.append(f"| `token_ring_buf` (1-bit flip) | negative `prove` sanity check | Injected `rd_data ^ 64'h1` corruption MUST fail | {os.environ['T_NEG_RING']}s | FAIL (expected) |")
           lines.append("")
           summary = "\n".join(lines)
           print(summary)
@@ -146,8 +171,8 @@ jobs:
               sys.exit(1)
           if failures != 0 or errors != 0:
               sys.exit(1)
-          if tests < 31:
-              print(f"ERROR: Expected at least 31 executed tests, got {tests}", file=sys.stderr)
+          if tests < 34:
+              print(f"ERROR: Expected at least 34 executed tests, got {tests}", file=sys.stderr)
               sys.exit(1)
           EOF
 

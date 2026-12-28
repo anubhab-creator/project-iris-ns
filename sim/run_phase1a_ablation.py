@@ -425,7 +425,7 @@ def main() -> int:
     for label, agg in (
         ("Same-Feat Pure SNN (60 B)", snn_agg),
         (f"Same-Feat 2L MLP ({mlp.memory_bytes_int8} B INT8)", mlp_agg),
-        (f"IRIS-NS ({iris_mem_b} B, <=132 cyc)", iris_agg),
+        (f"IRIS-NS ({iris_mem_b} B, <=140 cyc)", iris_agg),
     ):
         print(
             f"{label:32s} | {agg['recall'][0]:5.1f}+-{agg['recall'][1]:4.1f}% (min {agg['recall'][2]:4.1f}) "
