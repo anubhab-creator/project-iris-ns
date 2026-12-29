@@ -315,8 +315,9 @@ def test_phase1a_temporal_identical_tail_benchmark(phase1a_multisplit_bundle) ->
 
     stat_sums, iris_sums = [], []
     total_stalls = 0
-    for sp_seeds in TEMPORAL_TEST_SPLITS[:3]:
-        td = _load_temporal_split(sp_seeds[:4], duration_s=IDENTICAL_TAIL_DURATION_S)
+    # Evaluate across all 5 full disjoint unseen splits (n=120) to avoid small-sample noise
+    for sp_seeds in TEMPORAL_TEST_SPLITS:
+        td = _load_temporal_split(sp_seeds, duration_s=IDENTICAL_TAIL_DURATION_S)
         trials, sm = run_temporal_split(td, mlp_static, mlp_stack3, rnn, drop_prob=0.20, tail_frames=TAIL_FRAMES)
         total_stalls += sum(t.syntax_stalls for t in trials)
         stat_sums.append(sm["mlp_static"])
