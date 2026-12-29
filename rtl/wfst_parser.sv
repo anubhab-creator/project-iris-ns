@@ -601,7 +601,7 @@ module wfst_parser #(
     //      5.50 us @ 24 MHz, 11.00 us @ 12 MHz, ~9x under 100 us budget)
     //   3. Zero deadlock / stall-freedom (stall_error_cnt == 0 for all t >= 0)
     //   4. Beam bounds (active entries <= BEAM_K, all state IDs < 10 < 128)
-    localparam logic [7:0] F_NUM_STATES = 8'd10;
+    localparam logic [7:0] F_NUM_STATES = 8'd12;
     localparam logic [4:0] F_EDGE_MAX   = 5'd14;
     localparam logic [7:0] F_HYP_MAX    = 8'd34; // 2 + 2*14 + 1 + 3
     localparam logic [7:0] F_WCET_MAX   = 8'd140;

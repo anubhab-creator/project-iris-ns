@@ -1,11 +1,11 @@
-"""Project IRIS-NS (Phase 1A — Patch 4) — Real Leaky LIF & Temporal 8 KB VFT.
+"""Project IRIS-NS (Phase 1A — Patch 5) — Real Leaky LIF & High-SNR rho^1 8 KB VFT.
 
 Enforces the exact Charter v2.2 8 KB Vector-Feature Tensor (VFT) memory budget:
   - ``8x8`` spatial grid (64 macro-cells)
   - ``512-bit`` (``64 B`` packed ``uint8``) binary hypervector per cell
   - Active buffer : ``64 * 64 B = 4,096 B`` (current-step ``rho^0`` role bundle)
-  - Shadow buffer : ``64 * 64 B = 4,096 B`` (multi-step ``rho^1 / rho^2 / rho^3``
-                    cyclic-permutation temporal trace updated every frame)
+  - Shadow buffer : ``64 * 64 B = 4,096 B`` (exact 1-step ``rho^1(prev_active)``
+                    cyclic-permutation temporal buffer — zero 1:1 decay loss!)
   - Total VFT RAM : ``4,096 + 4,096 = 8,192 B`` (exact 8 KB)
 
 Strict causal data flow (zero raw-feature bypass):
@@ -15,26 +15,17 @@ Strict causal data flow (zero raw-feature bypass):
        ``v_th = 3``) with **no** ``*2`` instant-fire shortcut on channels 1-3:
        a single noisy glitch frame decays back to zero in 2 frames without
        firing; sustained 2-frame evidence fires cleanly.
-     - Updates ``shadow_buf`` by bundling ``rho^1(prev_active)`` with
-       ``rho^1(prev_shadow)`` using a balanced ROM parity tie-break mask so
-       multi-step history (lags ``t-1``, ``t-2``, ``t-3``) coexists in the
-       exact 4,096 B shadow buffer via near-orthogonal cyclic shifts.
+     - Updates ``shadow_buf = rho^1(prev_active)`` (100% signal weight, no
+       multi-lag 1:1 decay down to the 256/512 random noise floor).
      - Bundles current-step fired role HVs into ``active_buf`` (4,096 B).
   2. ``readout_symbols()`` (takes NO ``obs`` argument — zero bypass possible!):
      - Queries ``active_buf`` at ``rho^0(ROLE)`` (frame ``t``) AND unbinds
-       ``shadow_buf`` at ``rho^1(ROLE)``, ``rho^2(ROLE)``, and ``rho^3(ROLE)``
-       (frames ``t-1``, ``t-2``, ``t-3``) strictly via integer XNOR-popcount.
-     - Bridges the leaky LIF refractory reset cycle naturally via ``rho^1``
-       and decodes genuine multi-step temporal transitions straight from the
-       8 KB VFT memory:
-         * ``OCCLUSION_RELEASE``: barrier held at ``t-2/t-3`` then absent for
-           >= 2 frames (``t`` and ``t-1``) while looming persists now.
-         * ``CONV_RECEDING``: central looming active at ``t-2/t-3`` then absent
-           for >= 2 frames (``t`` and ``t-1``).
-
-Zeroing, inverting, or permuting the 8 KB VFT buffer before ``readout_symbols()``
-destroys the associative similarity scores and collapses downstream Stage 3
-WFST classification.
+       ``shadow_buf`` strictly at high-SNR ``rho^1(ROLE)`` (frame ``t-1``,
+       ``>= 304/512`` > ``+4.2 sigma`` above random ``256 +- 11``).
+     - Bridges the leaky LIF refractory reset naturally via ``rho^1`` and
+       emits 1-step transitions (``OCCLUSION_RELEASE``, ``CONV_RECEDING``).
+       Multi-frame (``150 ms+``) state persistence across occlusion is handled
+       by the deterministic hardware WFST (``rtl/wfst_parser.sv``).
 """
 
 from __future__ import annotations
@@ -109,7 +100,7 @@ class VftConfig:
     lat_flow_th: float = 120.0
     # XNOR-popcount associative readout thresholds (out of 512 bits; noise ~256 +- 11)
     role_match_th: int = 304      # active_buf rho^0 (> +4.2 sigma above random 256)
-    shadow_match_th: int = 288    # shadow_buf rho^1..3 (> +2.8 sigma/cell; >=3-cell row P_fa < 2e-7)
+    shadow_match_th: int = 304    # shadow_buf rho^1 (> +4.2 sigma; exact 1-step copy, zero decay loss)
     barrier_cells_th: int = 3     # min lower-half cells in one 8-col row matching ROLE_HORIZ_BARRIER
     doorway_sym_th: int = 3       # min(left_vert, right_vert) matching ROLE_VERT_EDGE
     cross_cells_th: int = 2       # min localized lateral crossing cells
@@ -191,12 +182,10 @@ class VftEncoder:
         self._role_bits = roles_bits                         # [12, 512] uint8 {0,1}
         self._role_bipolar = (2 * roles_bits.astype(np.int16) - 1)  # [12, 512] int16 {-1,+1}
         self._role_hvs = np.packbits(roles_bits, axis=1)     # [12, 64] packed uint8 (rho^0)
-        # Precomputed cyclic-permuted ROM prototypes for multi-step shadow unbinding
+        # Precomputed 1-bit cyclic-permuted ROM prototypes for high-SNR rho^1 unbinding
         self._role_hvs_rho1 = _permute_kbit_packed(self._role_hvs, 1)
-        self._role_hvs_rho2 = _permute_kbit_packed(self._role_hvs, 2)
-        self._role_hvs_rho3 = _permute_kbit_packed(self._role_hvs, 3)
 
-        # Fixed balanced 512-bit parity tie-break ROM vector for shadow bundling
+        # Fixed balanced 512-bit parity tie-break ROM vector for even-role bundling
         tie_bits = np.zeros(VFT_HV_BITS, dtype=np.uint8)
         tie_bits[: VFT_HV_BITS // 2] = 1
         rng.shuffle(tie_bits)
@@ -226,39 +215,14 @@ class VftEncoder:
         return np.packbits(out_bits)
 
     def _update_shadow_buf(self, prev_active: np.ndarray) -> None:
-        """Update 4,096 B temporal shadow buffer via cyclic shift ``rho^1`` bundling.
+        """Store exact 1-step cyclic-shifted ``rho^1(prev_active)`` in shadow_buf.
 
-        Recurrence per cell:
-          ``shadow[t] = bundle(rho^1(active[t-1]), rho^1(shadow[t-1]))``
-        using the fixed balanced parity tie-break mask so lags ``t-1``, ``t-2``,
-        and ``t-3`` coexist cleanly above noise inside the exact 4,096 B buffer.
+        Eliminates multi-lag 1:1 bundling decay so ``shadow_buf`` stays strictly
+        high-SNR (``512/512`` single role, ``~384/512`` for 2-3 bundled roles,
+        vs. ``256 +- 11`` random orthogonal noise). Multi-frame persistence across
+        occlusion is handled deterministically by the WFST (``rtl/wfst_parser.sv``).
         """
-        act_rot = _permute_1bit_packed(prev_active)
-        sh_rot = _permute_1bit_packed(self.shadow_buf)
-
-        act_nz = np.any(act_rot, axis=-1)  # [8, 8]
-        sh_nz = np.any(sh_rot, axis=-1)    # [8, 8]
-
-        new_sh = np.zeros_like(self.shadow_buf)
-        # Only prev_active nonzero: exact shift rho^1(prev_active)
-        only_a = act_nz & ~sh_nz
-        if np.any(only_a):
-            new_sh[only_a] = act_rot[only_a]
-        # Only prev_shadow nonzero: exact shift rho^1(prev_shadow) (preserves history across gaps)
-        only_s = ~act_nz & sh_nz
-        if np.any(only_s):
-            new_sh[only_s] = sh_rot[only_s]
-        # Both nonzero: equal-weight integer superposition with balanced tie-break
-        both = act_nz & sh_nz
-        if np.any(both):
-            a_bits = np.unpackbits(act_rot[both], axis=-1).astype(np.int16) * 2 - 1
-            s_bits = np.unpackbits(sh_rot[both], axis=-1).astype(np.int16) * 2 - 1
-            acc = a_bits + s_bits
-            tie_bit = (self._tie_bipolar > 0).astype(np.uint8)[None, :]
-            out_bits = np.where(acc > 0, 1, np.where(acc < 0, 0, tie_bit)).astype(np.uint8)
-            new_sh[both] = np.packbits(out_bits, axis=-1)
-
-        np.copyto(self.shadow_buf, new_sh)
+        np.copyto(self.shadow_buf, _permute_1bit_packed(prev_active))
 
     def write_vft(self, obs: Stage1GridObs) -> None:
         """Encode Stage 1 observations via leaky ternary LIF SNN into the 8 KB VFT."""
@@ -359,23 +323,18 @@ class VftEncoder:
     def readout_symbols(self) -> list[int]:
         """Decode discrete Sigma symbols STRICTLY by querying the 8 KB VFT buffer.
 
-        Unbinds BOTH ``active_buf`` (``rho^0``, step ``t``) AND ``shadow_buf``
-        (``rho^1``, ``rho^2``, ``rho^3``, steps ``t-1..t-3``). Takes NO ``obs``
-        argument — structurally impossible to bypass the VFT.
+        Unbinds ``active_buf`` (``rho^0``, step ``t``) AND ``shadow_buf``
+        (high-SNR ``rho^1``, step ``t-1``). Takes NO ``obs`` argument —
+        structurally impossible to bypass the VFT.
         """
         sim0 = self._query_similarity(self.active_buf, self._role_hvs)
-        # Query only the 6 roles needed for multi-step temporal shadow unbinding
         sh_roles = (ROLE_DIV_MED, ROLE_DIV_HIGH, ROLE_DIV_CRIT, ROLE_HORIZ_BARRIER, ROLE_VERT_EDGE, ROLE_LAT_CROSS)
         sim1 = self._query_similarity(self.shadow_buf, self._role_hvs_rho1[list(sh_roles)])
-        sim2 = self._query_similarity(self.shadow_buf, self._role_hvs_rho2[[ROLE_DIV_MED, ROLE_DIV_HIGH, ROLE_DIV_CRIT, ROLE_HORIZ_BARRIER]])
-        sim3 = self._query_similarity(self.shadow_buf, self._role_hvs_rho3[[ROLE_HORIZ_BARRIER]])
 
         th = self.cfg.role_match_th
         sh_th = self.cfg.shadow_match_th
         hit0 = sim0 >= th
         hit1 = sim1 >= sh_th
-        hit2 = sim2 >= sh_th
-        hit3 = sim3 >= sh_th
 
         # Divergence & central-sector detections strictly from VFT active_buf matches
         crit_hit = hit0[:, :, ROLE_DIV_CRIT]
@@ -388,30 +347,22 @@ class VftEncoder:
         has_high = int(np.sum((crit_hit | high_hit)[2:6, 2:6])) >= 2
         has_low = int(np.sum(crit_hit | high_hit | med_hit | low_hit)) >= 2
 
-        # Prior-step central looming unbound from shadow_buf via rho^1 / rho^2
-        # Indices in sim1/sim2: 0=DIV_MED, 1=DIV_HIGH, 2=DIV_CRIT, 3=HORIZ_BARRIER
+        # High-SNR 1-step temporal cues unbound from shadow_buf via rho^1
+        # Indices in sim1: 0=DIV_MED, 1=DIV_HIGH, 2=DIV_CRIT, 3=HORIZ_BARRIER, 4=VERT_EDGE, 5=LAT_CROSS
         loom_mask_1 = (hit1[:, :, 0] | hit1[:, :, 1] | hit1[:, :, 2])[2:6, 2:6]
-        loom_mask_2 = (hit2[:, :, 0] | hit2[:, :, 1] | hit2[:, :, 2])[2:6, 2:6]
         loom_t1 = int(np.sum(loom_mask_1)) >= 2
-        loom_t2 = int(np.sum(loom_mask_2)) >= 2
 
-        # Multi-step barrier persistence & release unbound via rho^0 / rho^1 / rho^2 / rho^3
-        # Bridges the genuine 1-frame leaky LIF refractory reset naturally!
         bar0_row_max = int(np.max(np.sum(hit0[3:8, :, ROLE_HORIZ_BARRIER], axis=1)))
         bar1_row_max = int(np.max(np.sum(hit1[3:8, :, 3], axis=1)))
-        bar2_row_max = int(np.max(np.sum(hit2[3:8, :, 3], axis=1)))
-        bar3_row_max = int(np.max(np.sum(hit3[3:8, :, 0], axis=1)))
         bar_now = bar0_row_max >= self.cfg.barrier_cells_th
         bar_t1 = bar1_row_max >= self.cfg.barrier_cells_th
-        bar_t2 = bar2_row_max >= self.cfg.barrier_cells_th
-        bar_t3 = bar3_row_max >= self.cfg.barrier_cells_th
-        # 2-frame shadow hold bridges genuine leaky LIF refractory reset + 1 dropped frame
-        barrier_present = bar_now or bar_t1 or bar_t2
-        # Barrier held 3 frames ago, now genuinely cleared for >= 3 consecutive frames while looming persists
-        occlusion_release = (not bar_now) and (not bar_t1) and (not bar_t2) and bar_t3 and (has_center or has_low)
+        # 1-frame shadow hold bridges genuine leaky LIF refractory reset at high SNR (>= 304/512)
+        barrier_present = bar_now or bar_t1
+        # 1-step barrier drop while looming is active (WFST filters spurious reset frames)
+        occlusion_release = (not bar_now) and bar_t1 and (has_center or has_low)
 
-        # Sustained central looming that stopped/retreated for >= 2 consecutive frames
-        conv_receding = (not has_center) and (not loom_t1) and loom_t2 and (not barrier_present)
+        # 1-step central looming drop with no active barrier
+        conv_receding = (not has_center) and loom_t1 and (not barrier_present)
 
         # Bilateral doorway & crossing cues bridge leaky LIF refractory reset via rho^1
         vert_any = hit0[:, :, ROLE_VERT_EDGE] | hit1[:, :, 4]
@@ -458,19 +409,16 @@ class VftEncoder:
                 syms.append(pack_sym(int(SigmaSymbol.SECTOR_CENTER), _conf(best_r)))
 
         if occlusion_release:
-            ref_sim, ref_idx = (sim2, 3) if bar_t2 else (sim3, 0)
-            syms.append(pack_sym(int(SigmaSymbol.OCCLUSION_RELEASE), _conf(ref_idx, ref_sim, sh_th)))
+            syms.append(pack_sym(int(SigmaSymbol.OCCLUSION_RELEASE), _conf(3, sim1, sh_th)))
 
         if conv_receding:
-            syms.append(pack_sym(int(SigmaSymbol.CONV_RECEDING), _conf(0, sim2, sh_th)))
+            syms.append(pack_sym(int(SigmaSymbol.CONV_RECEDING), _conf(0, sim1, sh_th)))
 
         if barrier_present:
             if bar_now:
                 syms.append(pack_sym(int(SigmaSymbol.BARRIER_STATIC), _conf(ROLE_HORIZ_BARRIER, sim0, th)))
-            elif bar_t1:
-                syms.append(pack_sym(int(SigmaSymbol.BARRIER_STATIC), _conf(3, sim1, sh_th)))
             else:
-                syms.append(pack_sym(int(SigmaSymbol.BARRIER_STATIC), _conf(3, sim2, sh_th)))
+                syms.append(pack_sym(int(SigmaSymbol.BARRIER_STATIC), _conf(3, sim1, sh_th)))
             syms.append(pack_sym(int(SigmaSymbol.OCCLUSION_HOLD), 2))
 
         if bilateral_doorway:

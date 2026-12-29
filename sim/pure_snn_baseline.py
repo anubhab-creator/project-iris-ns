@@ -409,3 +409,269 @@ class CompactMlpBaseline:
 
     def predict_trial(self, obs_seq: list[Stage1GridObs]) -> bool:
         return self._trial_prob_rate(obs_seq) >= self.trial_frac_th
+
+
+# ---------------------------------------------------------------------------
+# Phase 1A-Temporal (Patch 5) — Un-Poisoned Short-Window & Stateful Baselines
+# ---------------------------------------------------------------------------
+class StackedMlpBaseline:
+    """3-frame stacked MLP (``39 -> 16 (ReLU) -> 1``) evaluated on the occlusion tail.
+
+    Trained strictly on 3-frame windows *inside* the tail of temporal TRAIN_SEEDS
+    with clean labels (still blind to pre-tail history beyond 30 ms).
+    """
+
+    def __init__(
+        self,
+        window: int = 3,
+        hidden_dim: int = 16,
+        lr: float = 0.015,
+        l2_reg: float = 1e-2,
+        epochs: int = 250,
+        seed: int = 2027,
+    ) -> None:
+        self.window = window
+        self.hidden_dim = hidden_dim
+        self.lr = lr
+        self.l2_reg = l2_reg
+        self.epochs = epochs
+        self.seed = seed
+        in_dim = NUM_FEATURES * window
+        self.w1 = np.zeros((in_dim, hidden_dim), dtype=np.float64)
+        self.b1 = np.zeros(hidden_dim, dtype=np.float64)
+        self.w2 = np.zeros((hidden_dim, 1), dtype=np.float64)
+        self.b2 = np.zeros(1, dtype=np.float64)
+        self.feat_mean = np.zeros(NUM_FEATURES, dtype=np.float64)
+        self.feat_std = np.ones(NUM_FEATURES, dtype=np.float64)
+
+    @property
+    def num_params(self) -> int:
+        return int(self.w1.size + self.b1.size + self.w2.size + self.b2.size)
+
+    @property
+    def macs_per_frame(self) -> int:
+        return int(self.w1.size + self.w2.size)
+
+    @property
+    def memory_bytes_int8(self) -> int:
+        """INT8 weights + FP16 biases + FP16 per-feature mean/std stats."""
+        return int((self.w1.size + self.w2.size) + (self.b1.size + self.b2.size) * 2 + NUM_FEATURES * 4)
+
+    @property
+    def memory_bytes_fp32(self) -> int:
+        return int((self.num_params + NUM_FEATURES * 2) * 4)
+
+    def _forward(self, Xn: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        z1 = Xn @ self.w1 + self.b1
+        a1 = np.maximum(0.0, z1)
+        z2 = np.clip(a1 @ self.w2 + self.b2, -20.0, 20.0)
+        p = 1.0 / (1.0 + np.exp(-z2))
+        return z1, a1, p
+
+    def _stack_tail(self, feats_n: np.ndarray, tail_frames: int) -> np.ndarray:
+        n = feats_n.shape[0]
+        start = max(self.window - 1, n - tail_frames)
+        rows = [feats_n[t - self.window + 1 : t + 1].reshape(-1) for t in range(start, n)]
+        return np.vstack(rows)
+
+    def fit(self, train_obs_seqs: list[tuple[list[Stage1GridObs], bool]], tail_frames: int = 15) -> None:
+        all_f = [extract_snn_features(o) for seq, _ in train_obs_seqs for o in seq]
+        F = np.vstack(all_f)
+        self.feat_mean = F.mean(axis=0)
+        self.feat_std = np.maximum(F.std(axis=0), 1e-6)
+
+        xs, ys = [], []
+        for seq, is_hz in train_obs_seqs:
+            fn = (np.vstack([extract_snn_features(o) for o in seq]) - self.feat_mean) / self.feat_std
+            st = self._stack_tail(fn, tail_frames=tail_frames)
+            xs.append(st)
+            ys.append(np.full((st.shape[0], 1), 1.0 if is_hz else 0.0, dtype=np.float64))
+        X = np.vstack(xs)
+        y = np.vstack(ys)
+
+        rng = np.random.default_rng(self.seed)
+        in_dim = NUM_FEATURES * self.window
+        self.w1 = rng.normal(0.0, np.sqrt(2.0 / in_dim), size=(in_dim, self.hidden_dim))
+        self.b1 = np.zeros(self.hidden_dim, dtype=np.float64)
+        self.w2 = rng.normal(0.0, np.sqrt(2.0 / self.hidden_dim), size=(self.hidden_dim, 1))
+        self.b2 = np.zeros(1, dtype=np.float64)
+
+        params = [self.w1, self.b1, self.w2, self.b2]
+        m = [np.zeros_like(p) for p in params]
+        v = [np.zeros_like(p) for p in params]
+        b1_a, b2_a, eps = 0.9, 0.999, 1e-8
+        inv_n = 1.0 / y.shape[0]
+        for t in range(1, self.epochs + 1):
+            z1, a1, p_hat = self._forward(X)
+            dz2 = (p_hat - y) * inv_n
+            dw2 = a1.T @ dz2 + self.l2_reg * self.w2
+            db2 = dz2.sum(axis=0)
+            da1 = dz2 @ self.w2.T
+            dz1 = da1 * (z1 > 0.0)
+            dw1 = X.T @ dz1 + self.l2_reg * self.w1
+            db1 = dz1.sum(axis=0)
+            for idx, (param, grad) in enumerate(zip(params, (dw1, db1, dw2, db2))):
+                m[idx] = b1_a * m[idx] + (1.0 - b1_a) * grad
+                v[idx] = b2_a * v[idx] + (1.0 - b2_a) * (grad * grad)
+                param -= self.lr * (m[idx] / (1.0 - b1_a**t)) / (np.sqrt(v[idx] / (1.0 - b2_a**t)) + eps)
+
+    def predict_tail(
+        self,
+        obs_seq: list[Stage1GridObs],
+        tail_frames: int = 15,
+        drop_prob: float = 0.0,
+        rng: np.random.Generator | None = None,
+    ) -> bool:
+        raw = np.vstack([extract_snn_features(o) for o in obs_seq])
+        if drop_prob > 0.0 and rng is not None:
+            raw = raw * (rng.random(raw.shape) >= drop_prob)
+        fn = (raw - self.feat_mean) / self.feat_std
+        st = self._stack_tail(fn, tail_frames=tail_frames)
+        _, _, p = self._forward(st)
+        return float(np.mean(p[:, 0])) >= 0.50
+
+
+class CompactElmanRnnBaseline:
+    """Compact stateful Elman RNN (``13 -> 12 (tanh) -> 1``), pure NumPy BPTT.
+
+    Trained strictly with **un-poisoned sequence-level loss on the final tail
+    window** so the recurrent hidden state learns to carry pre-occlusion hazard
+    context across the identical 150 ms occlusion tail.
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int = 12,
+        lr: float = 0.02,
+        l2_reg: float = 2e-3,
+        epochs: int = 180,
+        seed: int = 2028,
+    ) -> None:
+        self.hidden_dim = hidden_dim
+        self.lr = lr
+        self.l2_reg = l2_reg
+        self.epochs = epochs
+        self.seed = seed
+        self.w_xh = np.zeros((NUM_FEATURES, hidden_dim), dtype=np.float64)
+        self.w_hh = np.zeros((hidden_dim, hidden_dim), dtype=np.float64)
+        self.b_h = np.zeros(hidden_dim, dtype=np.float64)
+        self.w_hy = np.zeros((hidden_dim, 1), dtype=np.float64)
+        self.b_y = np.zeros(1, dtype=np.float64)
+        self.feat_mean = np.zeros(NUM_FEATURES, dtype=np.float64)
+        self.feat_std = np.ones(NUM_FEATURES, dtype=np.float64)
+
+    @property
+    def num_params(self) -> int:
+        return int(self.w_xh.size + self.w_hh.size + self.b_h.size + self.w_hy.size + self.b_y.size)
+
+    @property
+    def macs_per_frame(self) -> int:
+        return int(self.w_xh.size + self.w_hh.size + self.w_hy.size)
+
+    @property
+    def memory_bytes_int8(self) -> int:
+        """INT8 weights + FP16 biases + FP16 norm stats + INT8 hidden state."""
+        w_bytes = self.w_xh.size + self.w_hh.size + self.w_hy.size
+        b_bytes = (self.b_h.size + self.b_y.size) * 2
+        norm_bytes = NUM_FEATURES * 4
+        return int(w_bytes + b_bytes + norm_bytes + self.hidden_dim)
+
+    @property
+    def memory_bytes_fp32(self) -> int:
+        return int((self.num_params + NUM_FEATURES * 2 + self.hidden_dim) * 4)
+
+    def fit(self, train_obs_seqs: list[tuple[list[Stage1GridObs], bool]], tail_frames: int = 15) -> None:
+        seqs_raw = [np.vstack([extract_snn_features(o) for o in seq]) for seq, _ in train_obs_seqs]
+        F = np.vstack(seqs_raw)
+        self.feat_mean = F.mean(axis=0)
+        self.feat_std = np.maximum(F.std(axis=0), 1e-6)
+        seqs_n = [(r - self.feat_mean) / self.feat_std for r in seqs_raw]
+        labels = [1.0 if is_hz else 0.0 for _, is_hz in train_obs_seqs]
+
+        rng = np.random.default_rng(self.seed)
+        h = self.hidden_dim
+        self.w_xh = rng.normal(0.0, 1.0 / np.sqrt(NUM_FEATURES), size=(NUM_FEATURES, h))
+        # Orthogonal-ish scaled recurrence keeps gradients healthy over 15+ frames
+        q, _ = np.linalg.qr(rng.normal(0.0, 1.0, size=(h, h)))
+        self.w_hh = 0.85 * q
+        self.b_h = np.zeros(h, dtype=np.float64)
+        self.w_hy = rng.normal(0.0, 1.0 / np.sqrt(h), size=(h, 1))
+        self.b_y = np.zeros(1, dtype=np.float64)
+
+        params = [self.w_xh, self.w_hh, self.b_h, self.w_hy, self.b_y]
+        m = [np.zeros_like(p) for p in params]
+        v = [np.zeros_like(p) for p in params]
+        b1_a, b2_a, eps = 0.9, 0.999, 1e-8
+        inv_s = 1.0 / max(1, len(seqs_n))
+
+        for epoch in range(1, self.epochs + 1):
+            dw_xh = np.zeros_like(self.w_xh)
+            dw_hh = np.zeros_like(self.w_hh)
+            db_h = np.zeros_like(self.b_h)
+            dw_hy = np.zeros_like(self.w_hy)
+            db_y = np.zeros_like(self.b_y)
+
+            for X, y in zip(seqs_n, labels):
+                T = X.shape[0]
+                tail_start = max(0, T - tail_frames)
+                hs = np.zeros((T + 1, h), dtype=np.float64)
+                ps = np.zeros(T, dtype=np.float64)
+                for t in range(T):
+                    hs[t + 1] = np.tanh(X[t] @ self.w_xh + hs[t] @ self.w_hh + self.b_h)
+                    if t >= tail_start:
+                        z = float(np.clip((hs[t + 1] @ self.w_hy + self.b_y)[0], -20.0, 20.0))
+                        ps[t] = 1.0 / (1.0 + np.exp(-z))
+
+                # Un-poisoned BPTT: loss computed ONLY on the final tail window
+                dh_next = np.zeros(h, dtype=np.float64)
+                tail_scale = 1.0 / max(1, T - tail_start)
+                for t in range(T - 1, -1, -1):
+                    dh = dh_next
+                    if t >= tail_start:
+                        dz = (ps[t] - y) * tail_scale
+                        dw_hy += np.outer(hs[t + 1], dz)
+                        db_y += dz
+                        dh = dh + self.w_hy[:, 0] * dz
+                    dtanh = dh * (1.0 - hs[t + 1] * hs[t + 1])
+                    dw_xh += np.outer(X[t], dtanh)
+                    dw_hh += np.outer(hs[t], dtanh)
+                    db_h += dtanh
+                    dh_next = dtanh @ self.w_hh.T
+
+            grads = [
+                dw_xh * inv_s + self.l2_reg * self.w_xh,
+                dw_hh * inv_s + self.l2_reg * self.w_hh,
+                db_h * inv_s,
+                dw_hy * inv_s + self.l2_reg * self.w_hy,
+                db_y * inv_s,
+            ]
+            # Global gradient norm clip for BPTT stability
+            gnorm = float(np.sqrt(sum(float(np.sum(g * g)) for g in grads)))
+            if gnorm > 5.0:
+                grads = [g * (5.0 / gnorm) for g in grads]
+
+            for idx, (param, grad) in enumerate(zip(params, grads)):
+                m[idx] = b1_a * m[idx] + (1.0 - b1_a) * grad
+                v[idx] = b2_a * v[idx] + (1.0 - b2_a) * (grad * grad)
+                param -= self.lr * (m[idx] / (1.0 - b1_a**epoch)) / (np.sqrt(v[idx] / (1.0 - b2_a**epoch)) + eps)
+
+    def predict_tail(
+        self,
+        obs_seq: list[Stage1GridObs],
+        tail_frames: int = 15,
+        drop_prob: float = 0.0,
+        rng: np.random.Generator | None = None,
+    ) -> bool:
+        raw = np.vstack([extract_snn_features(o) for o in obs_seq])
+        if drop_prob > 0.0 and rng is not None:
+            raw = raw * (rng.random(raw.shape) >= drop_prob)
+        X = (raw - self.feat_mean) / self.feat_std
+        h = np.zeros(self.hidden_dim, dtype=np.float64)
+        tail_start = max(0, X.shape[0] - tail_frames)
+        probs = []
+        for t in range(X.shape[0]):
+            h = np.tanh(X[t] @ self.w_xh + h @ self.w_hh + self.b_h)
+            if t >= tail_start:
+                z = float(np.clip((h @ self.w_hy + self.b_y)[0], -20.0, 20.0))
+                probs.append(1.0 / (1.0 + np.exp(-z)))
+        return float(np.mean(probs)) >= 0.50 if probs else False

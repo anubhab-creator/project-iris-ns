@@ -54,7 +54,9 @@ S_DOORWAY_R = 6
 S_DOORWAY_SAFE = 7
 S_CROSSING = 8
 S_LOOM_CONFIRM = 9
-NUM_STATES = 10
+S_OCCL_HAZARD = 10
+S_OCCL_HOLD = 11
+NUM_STATES = 12
 
 
 @dataclass(frozen=True)
@@ -256,15 +258,16 @@ class WfstParser:
         for s in loom_syms:
             add(S_LOOM_CENTER, s, S_LOOM_CONFIRM, pred=int(PredicateId.LOOMING_IN_LANE), urg=12, cost=5, emit=True)
 
-        # --- Barrier-occluded safe state (suppresses looming until OCCLUSION_RELEASE) ---
+        # --- Barrier-occluded safe state (suppresses looming until TTL expires) ---
         add(S_BARRIER_SEEN, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
         add(S_BARRIER_SEEN, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
-        add(S_BARRIER_SEEN, int(SigmaSymbol.OCCLUSION_RELEASE), S_LOOM_SEEN, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=10, cost=3, emit=False)
         for s in loom_syms:
             add(S_BARRIER_SEEN, s, S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=3, emit=True)
         add(S_BARRIER_SAFE, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
         add(S_BARRIER_SAFE, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
-        add(S_BARRIER_SAFE, int(SigmaSymbol.OCCLUSION_RELEASE), S_LOOM_SEEN, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=10, cost=3, emit=False)
+        add(S_BARRIER_SAFE, int(SigmaSymbol.SECTOR_CENTER), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=3, emit=True)
+        for s in loom_syms:
+            add(S_BARRIER_SAFE, s, S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=3, emit=True)
 
         # --- Bilateral doorway safe state (suppresses looming) ---
         add(S_DOORWAY_L, int(SigmaSymbol.LANE_BOUNDARY_R), S_DOORWAY_SAFE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
@@ -272,10 +275,13 @@ class WfstParser:
         add(S_DOORWAY_SAFE, int(SigmaSymbol.LANE_BOUNDARY_L), S_DOORWAY_SAFE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
         add(S_DOORWAY_SAFE, int(SigmaSymbol.LANE_BOUNDARY_R), S_DOORWAY_SAFE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
 
-        # --- From S_LOOM_CONFIRM (veto override if barrier/doorway/retreat arrives) ---
-        add(S_LOOM_CONFIRM, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
-        add(S_LOOM_CONFIRM, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
-        add(S_LOOM_CONFIRM, int(SigmaSymbol.CONV_RECEDING), S_IDLE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
+        # --- From S_LOOM_CONFIRM (confirmed unoccluded hazard persists across occlusion!) ---
+        # Transition into S_OCCL_HAZARD (10) <-> S_OCCL_HOLD (11) ping-pong so TTL=50 ms
+        # refreshes across 150 ms+ occlusion windows emitting OCCLUDED_HAZARD_RISK
+        # (without bouncing back into LOOMING_IN_LANE during occluded frames).
+        add(S_LOOM_CONFIRM, int(SigmaSymbol.BARRIER_STATIC), S_OCCL_HAZARD, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=11, cost=2, emit=True)
+        add(S_LOOM_CONFIRM, int(SigmaSymbol.OCCLUSION_HOLD), S_OCCL_HAZARD, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=11, cost=2, emit=True)
+        add(S_LOOM_CONFIRM, int(SigmaSymbol.CONV_RECEDING), S_OCCL_HAZARD, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=10, cost=3, emit=False)
         add(S_LOOM_CONFIRM, int(SigmaSymbol.LANE_BOUNDARY_L), S_DOORWAY_L, cost=3)
         add(S_LOOM_CONFIRM, int(SigmaSymbol.LANE_BOUNDARY_R), S_DOORWAY_R, cost=3)
         for s in loom_syms:
@@ -283,8 +289,19 @@ class WfstParser:
         for ts in ttc_syms:
             add(S_LOOM_CONFIRM, ts, S_LOOM_CONFIRM, pred=int(PredicateId.LOOMING_IN_LANE), urg=14, cost=3, emit=True)
 
-        # --- From S_CROSSING ---
+        # --- S_OCCL_HAZARD (10) <-> S_OCCL_HOLD (11): hazard hidden behind occluder ---
+        for st_cur, st_alt in ((S_OCCL_HAZARD, S_OCCL_HOLD), (S_OCCL_HOLD, S_OCCL_HAZARD)):
+            add(st_cur, int(SigmaSymbol.BARRIER_STATIC), st_alt, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=11, cost=2, emit=True)
+            add(st_cur, int(SigmaSymbol.OCCLUSION_HOLD), st_alt, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=11, cost=2, emit=True)
+            add(st_cur, int(SigmaSymbol.STATIC_BG), S_IDLE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
+            add(st_cur, int(SigmaSymbol.CONV_RECEDING), S_IDLE, pred=int(PredicateId.BENIGN_EXPANSION), urg=1, cost=2, emit=True)
+            for s in loom_syms:
+                add(st_cur, s, st_cur, pred=int(PredicateId.OCCLUDED_HAZARD_RISK), urg=11, cost=3, emit=True)
+
+        # --- From S_CROSSING (benign crossing entering occlusion becomes BARRIER_SAFE) ---
         add(S_CROSSING, int(SigmaSymbol.TRANS_FLOW_LAT), S_CROSSING, pred=int(PredicateId.CROSSING_FAST), urg=2, cost=3, emit=True)
+        add(S_CROSSING, int(SigmaSymbol.BARRIER_STATIC), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
+        add(S_CROSSING, int(SigmaSymbol.OCCLUSION_HOLD), S_BARRIER_SAFE, pred=int(PredicateId.OCCLUDED_BARRIER_SAFE), urg=2, cost=2, emit=True)
 
         # --- Explicit wildcard skip transitions (in_sym == 0xFF) on every state ---
         # Guarantees zero syntax stalls under 20% dropped or reordered symbols.

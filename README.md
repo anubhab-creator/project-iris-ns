@@ -15,10 +15,10 @@ Event-Driven Neuromorphic Vision & Bounded Neuro-Symbolic Scene-Graph Parser.
 - `rtl/synth_up5k.ys`, `rtl/synth_up5k_pinwrap.ys`, `rtl/pnr_up5k.sh` — Yosys + 5-seed `nextpnr-ice40` + `icetime` synthesis, P&R, and STA flow (`12 MHz` native UPduino gate).
 - `sim/iris_types.py` — Python `dataclasses` + little-endian `struct` (`<BBBBBB` / `<BBBBHH`) pack/unpack helpers.
 - `sim/event_gen.py` & `sim/tier1_divergence.py` — Synthetic `320×320` event generator and blind Tier 1 IMU-compensated divergence / TTC estimator (with causal `2×5 ms` sub-windowing and bilateral peripheral FOE forward-ego subtraction).
-- `sim/relational_scenarios.py` — Randomized 4-scenario static benchmark (`TRAIN_SEEDS = 0..14`, 5 disjoint test splits `n = 200`, `80–200 deg/s` uniform rotation, `20–35%` event drop, `2–5%` clutter) + symmetric time-order-mirrored Phase 1A-Temporal benchmark (`n = 120`).
-- `sim/vft_encoder.py` — Stage 2 genuinely leaky ternary LIF SNN (no `*2` instant-fire shortcut) + causally coupled `8,192 B` temporal VFT (`active_buf` `rho^0` + `shadow_buf` `rho^1..rho^3` unbinding; zero `obs` argument on `readout_symbols()`).
-- `sim/wfst_parser.py` — Bit-exact Python reference matching `rtl/wfst_parser.sv` 1-for-1 (`10` states, `70` packed 6-byte edges, `676 B` active / `1,024 B` padded ROM, `0` Python-only shortcuts).
-- `sim/pure_snn_baseline.py` — Fair same-feature 13-input baselines trained strictly on `TRAIN_SEEDS`: ternary LIF `PureSnnBaseline` (`60 B`) and pure-NumPy 2-layer ReLU `CompactMlpBaseline` (`13→16→1`, `241` params, `310 B` INT8).
+- `sim/relational_scenarios.py` — Randomized 4-scenario static benchmark (`TRAIN_SEEDS = 0..14`, 5 disjoint test splits `n = 200`, `80–200 deg/s` uniform rotation, `20–35%` event drop, `2–5%` clutter) + identical-tail `150 ms` occlusion Phase 1A-Temporal benchmark (`n = 120`).
+- `sim/vft_encoder.py` — Stage 2 genuinely leaky ternary LIF SNN (no `*2` instant-fire shortcut) + causally coupled `8,192 B` VFT (`active_buf` `rho^0` + exact 1-step high-SNR `shadow_buf = rho^1(prev_active)` unbinding, `>= 304/512`; zero `obs` argument on `readout_symbols()`).
+- `sim/wfst_parser.py` — Bit-exact Python reference matching `rtl/wfst_parser.sv` 1-for-1 (`12` states, `90` packed 6-byte edges, `796 B` active / `1,024 B` padded ROM, `0` Python-only shortcuts; `S_OCCL_HAZARD <-> S_OCCL_HOLD` persists hazard state across `150 ms+` occlusion).
+- `sim/pure_snn_baseline.py` — Fair same-feature 13-input baselines trained strictly on clean splits: ternary LIF `PureSnnBaseline` (`60 B`), `CompactMlpBaseline` (`13→16→1`, `241` params, `310 B` INT8), `StackedMlpBaseline` (`39→16→1`, `726 B` INT8), and un-poisoned BPTT `CompactElmanRnnBaseline` (`13→12→1`, `402 B` INT8, `312` MACs/frame).
 - `sim/run_phase1a_ablation.py` & `sim/run_phase1a_temporal.py` — 5-split static and order-dependent temporal ablation runners generating `sim/phase1a_ablation.png` and `sim/phase1a_temporal.png`.
 - `sim/dsec_loader.py`, `sim/run_phase1c_dsec.py`, `sim/video_to_events.py`, `sim/run_video_demo.py` — Phase 1C DSEC-Detection loader (with RANSAC ego-motion fallback) and log-intensity video-to-DVS emulator + annotated MP4 runner.
 - `tests/` — Automated `pytest` suite (`test_formal.py`, `test_phase0.py`, `test_phase1a.py`, `test_phase1b.py`, `test_phase1c.py`, `test_video_pipeline.py`).
@@ -44,37 +44,37 @@ Event-Driven Neuromorphic Vision & Bounded Neuro-Symbolic Scene-Graph Parser.
 
 ### Phase 1A Static — Fair 13-Feature Comparison (5 Disjoint Splits, `n = 200` Unseen Clips)
 
-All models receive the exact same 13 Stage 1 features (`TRAIN_SEEDS = 0..14`). IRIS-NS uses the genuinely leaky ternary LIF (no `*2` shortcut), causal `8,192 B` temporal VFT (zero `obs` bypass), and bit-exact `676 B` WFST under `20–35%` event drop + `20%` symbol drop/reorder:
+All models receive the exact same 13 Stage 1 features (`TRAIN_SEEDS = 0..14`). IRIS-NS uses the genuinely leaky ternary LIF (no `*2` shortcut), causal `8,192 B` high-SNR `rho^1` VFT (zero `obs` bypass), and 12-state bit-exact `796 B` WFST under `20–35%` event drop + `20%` symbol drop/reorder:
 
 | Model | Recall (`mean±std`, min) | Precision | F1 (`mean±std`, min) | Trap FPR (max) | Bar / Door / Cross | Memory | Formal WCET |
 |---|---:|---:|---:|---:|---:|---:|---|
 | Same-Feat Pure SNN (ternary LIF) | `94.0 ± 4.9%` (`90.0`) | `77.4 ± 4.0%` | `84.7 ± 1.9%` (`81.8`) | `4.0 ± 3.7%` (`10.0`) | `8.0 / 0.0 / 20.0%` | `60 B` | None |
 | Same-Feat 2L MLP (`13→16→1`) | `96.0 ± 4.9%` (`90.0`) | `94.8 ± 6.7%` | **`95.1 ± 2.9%`** (`90.9`) | **`2.0 ± 4.0%`** (`10.0`) | `4.0 / 0.0 / 2.0%` | **`310 B` INT8** | None |
-| IRIS-NS (`8 KB` VFT + WFST) | `92.0 ± 7.5%` (`80.0`) | `73.6 ± 7.7%` | `81.6 ± 6.9%` (`72.0`) | `12.0 ± 2.4%` (`15.0`) | `24.0 / 0.0 / 10.0%` | `9,892 B` | `≤ 140 cyc` |
+| IRIS-NS (`8 KB` VFT + WFST) | `88.0 ± 14.7%` (`60.0`) | `71.7 ± 9.2%` | `78.4 ± 9.9%` (`63.2`) | `14.0 ± 4.9%` (`20.0`) | `28.0 / 0.0 / 8.0%` | `10,012 B` | `≤ 140 cyc` |
 
-*Honest Pareto note:* On static 4-class clips, the compact `310 B INT8` 2-layer MLP outperforms IRIS-NS on F1, Trap FPR, and parameter bytes. Removing the `*2` instant-fire shortcut in Patch 4 also raised IRIS-NS's static `OCCLUDED_BARRIER_SAFE` FPR honestly from `10.0%` (Patch 3) to `24.0%` under `20–35%` event drop.
+*Honest Pareto note:* On static 4-class clips, the compact `310 B INT8` 2-layer MLP outperforms IRIS-NS on F1, Trap FPR, and parameter bytes. Removing the `*2` instant-fire shortcut (Patch 4) and enabling occlusion hazard persistence (`S_OCCL_HAZARD <-> S_OCCL_HOLD`, Patch 5) raised static `OCCLUDED_BARRIER_SAFE` FPR honestly from `10.0%` (Patch 3) to `28.0%` under `20–35%` event drop.
 
-*Causal ablations (Split 0, `n = 40`):* `VFT zeroed` and `VFT inverted` both collapse F1 from `90.9%` to **`0.0%`** (`-90.9 pp`); disabling IMU compensation drops F1 to `71.4%` (`-19.5 pp`) and spikes Crossing FPR from `0.0%` to **`50.0%`**.
+*Causal ablations (Split 0, `n = 40`):* `VFT zeroed` and `VFT inverted` both collapse F1 from `90.9%` to **`0.0%`** (`-90.9 pp`); disabling IMU compensation drops F1 to `80.0%` (`-10.9 pp`) and spikes Crossing FPR from `0.0%` to **`20.0%`** (`+20.0 pp`).
 
-### Phase 1A-Temporal — Order-Dependent Time-Mirrored Pairs (5 Splits, `n = 120` Unseen Clips)
+### Phase 1A-Temporal — Identical `150 ms` Occlusion Tail (5 Disjoint Splits, `n = 120` Unseen Clips)
 
-Two time-order-mirrored pairs with matched `~50/50` single-frame marginal feature distributions (`OCCLUDED_THEN_EMERGED_HAZARD` vs. `EMERGED_THEN_OCCLUDED_SAFE`; `RETREAT_THEN_APPROACH_HAZARD` vs. `APPROACH_THEN_RETREAT_SAFE`), `20–35%` event drop, and matched `20%` feature/symbol dropout:
+The final `150 ms` (`[0.45, 0.60] s`, 15 frames) are **mathematically identical in distribution** across `LOOM_INTO_OCCLUSION_HAZARD` and `CROSS_OR_RECEDE_INTO_OCCLUSION_SAFE` (static horizontal guardrail + rotating background + clutter, zero object events). All 4 models are **un-poisoned** and evaluated strictly on their final `150 ms` tail decision under `20–35%` event drop and matched `20%` feature/symbol dropout:
 
-| Model | Recall (`mean±std`) | Precision | F1 (`mean±std`, min) | FPR (`mean±std`, max) |
-|---|---:|---:|---:|---:|
-| Same-Feat Pure SNN (`60 B`, avg) | `68.3 ± 18.6%` | `50.5 ± 11.1%` | `58.0 ± 14.0%` (`30.8`) | `65.0 ± 9.7%` (`83.3`) |
-| Stateless 2L MLP (`310 B`, avg) | `81.7 ± 9.7%` | `52.7 ± 5.8%` | `64.0 ± 7.0%` (`53.3`) | `73.3 ± 9.7%` (`83.3`) |
-| Stateless 2L MLP (`310 B`, tail) | `38.3 ± 18.7%` | `48.3 ± 15.5%` | `42.1 ± 18.4%` (`12.5`) | `35.0 ± 8.2%` (`41.7`) |
-| **IRIS-NS (`8 KB` VFT + WFST, stream)** | **`93.3 ± 6.2%`** | **`74.9 ± 8.5%`** | **`82.5 ± 3.3%`** (`78.6`) | **`33.3 ± 13.9%`** (`50.0`) |
+| Model | Acc (`mean±std`) | Recall | F1 (`mean±std`, min) | FPR (`mean±std`, max) | Memory (INT8) | MACs / Formal WCET |
+|---|---:|---:|---:|---:|---:|---|
+| Stateless 2L MLP (static-train, tail) | `50.0 ± 0.0%` | `0.0 ± 0.0%` | `0.0 ± 0.0%` (`0.0`) | `0.0 ± 0.0%` (`0.0`) | `310 B` | `224` / None |
+| 3-Frame Stacked MLP (tail, `30 ms`) | `56.7 ± 8.6%` | `78.3 ± 6.7%` | `64.5 ± 5.9%` (`57.1`) | `65.0 ± 15.3%` (`91.7`) | `726 B` | `640` / None |
+| Compact Stateful Elman RNN (BPTT) | `77.5 ± 4.2%` | `73.3 ± 9.7%` | `76.3 ± 5.1%` (`69.6`) | `18.3 ± 6.2%` (`25.0`) | **`402 B`** | `312` / None |
+| **IRIS-NS (`8 KB` VFT + `796 B` WFST)** | **`78.3 ± 7.6%`** | **`73.3 ± 12.2%`** | **`76.8 ± 8.8%`** (`66.7`) | **`16.7 ± 7.5%`** (`25.0`) | `10,012 B` | **`0` / `≤ 140 cyc`** |
 
-On order-dependent sequences, IRIS-NS outperforms the stateless `310 B` 2L MLP (`avg`) by **`+18.5 pp` F1** and **`-40.0 pp` FPR** with **`0` WFST stalls** (`OCCLUSION_RELEASE = 13`, `CONV_RECEDING = 97`).
+*Honest head-to-head note:* Stateless and short-window (`30 ms`) tail classifiers fail cleanly on the identical `150 ms` tail (`50.0%` and `56.7%` Acc). Against a fair, un-poisoned stateful Elman RNN (`402 B` INT8, `312` MACs/frame), IRIS-NS achieves slightly higher Acc (`+0.8 pp`), higher F1 (`+0.5 pp`), and lower FPR (`-1.6 pp`) with **`0` stalls**, **`0` multipliers**, formally proven unbounded `WCET ≤ 140 cyc`, and zero-retrain editable grammar rules — at the cost of `24.9×` more RAM (`10,012 B` vs. `402 B`).
 
 ### Phase 1B — Synthesizable RTL, Formal Verification & UPduino v3.1 P&R
 
 | Check | Result | Target | Status |
 |---|---|---|---|
-| Memory: VFT / WFST active (padded ROM) / Ring | `8,192 B` / `676 B` (`1,024 B`) / `1,024 B` | `8 KB` / `≤ 12.25 KB` / `1 KB` | PASS |
-| `iverilog`/`vvp` core + 25-pin wrapper parity | `133 / 133` bit-exact 64-bit tokens, `0` stalls | `100%`, `0` stalls | PASS |
+| Memory: VFT / WFST active (padded ROM) / Ring | `8,192 B` / `796 B` (`1,024 B`) / `1,024 B` | `8 KB` / `≤ 12.25 KB` / `1 KB` | PASS |
+| `iverilog`/`vvp` core + 25-pin wrapper parity | `146 / 146` bit-exact 64-bit tokens, `0` stalls | `100%`, `0` stalls | PASS |
 | SymbiYosys `token_ring_buf` (`prove` + `cover`) | `fill ≤ 128`, `rd_valid`, ptr inv + **symbolic 64-bit FIFO data integrity** | unbounded k-induction | PASS |
 | SymbiYosys `wfst_parser` (`prove` + `cover`) | `f_rem' < f_rem` (0 loops `∀t≥0`), **`WCET ≤ 140 cyc`** (`5.83 µs @ 24 MHz`, `11.67 µs @ 12 MHz`), `stalls = 0` | unbounded k-induction | PASS |
 | Negative formal fault-injection checks | Injected `ST_SCAN_REQ` stall AND 1-bit `rd_data ^ 1` flip both rejected | must FAIL | PASS |

@@ -725,74 +725,73 @@ def extract_stage1_observations(
 
 
 # ---------------------------------------------------------------------------
-# Phase 1A-Temporal (Patch 4) — Multi-Step Order-Dependent Scenarios
+# Phase 1A-Temporal (Patch 5) — Identical-Tail Occlusion Persistence Task
 # ---------------------------------------------------------------------------
 TEMPORAL_SCENARIO_NAMES: tuple[str, ...] = (
-    "OCCLUDED_THEN_EMERGED_HAZARD",
-    "RETREAT_THEN_APPROACH_HAZARD",
-    "EMERGED_THEN_OCCLUDED_SAFE",
-    "APPROACH_THEN_RETREAT_SAFE",
+    "LOOM_INTO_OCCLUSION_HAZARD",
+    "CROSS_OR_RECEDE_INTO_OCCLUSION_SAFE",
 )
 
-TEMPORAL_TRAIN_SEEDS: tuple[int, ...] = tuple(range(500, 510))   # 40 clips
+TEMPORAL_TRAIN_SEEDS: tuple[int, ...] = tuple(range(700, 720))   # 40 clips (20 H / 20 B)
 TEMPORAL_TEST_SPLITS: tuple[tuple[int, ...], ...] = (
-    tuple(range(600, 606)),
-    tuple(range(620, 626)),
-    tuple(range(640, 646)),
-    tuple(range(660, 666)),
-    tuple(range(680, 686)),
-)  # 5 disjoint unseen splits x 24 clips = 120 unseen temporal clips
+    tuple(range(800, 812)),
+    tuple(range(820, 832)),
+    tuple(range(840, 852)),
+    tuple(range(860, 872)),
+    tuple(range(880, 892)),
+)  # 5 disjoint unseen splits x 24 clips = 120 unseen identical-tail clips
+
+IDENTICAL_TAIL_START_S = 0.45
+IDENTICAL_TAIL_DURATION_S = 0.60
 
 
 def generate_temporal_scenario(
     scenario: str,
     seed: int = 0,
-    duration_s: float = 0.60,
+    duration_s: float = IDENTICAL_TAIL_DURATION_S,
     event_drop_rate: float | None = None,
     clutter_rate: float | None = None,
     sim_dt_s: float = 0.002,
+    t_occl_s: float = IDENTICAL_TAIL_START_S,
 ) -> RelationalStream:
-    """Generate a randomized 320x320 order-dependent temporal scenario clip.
+    """Generate a randomized 320x320 identical-tail temporal occlusion clip.
 
-    Two exact time-order-mirrored pairs where single-frame marginal feature
-    distributions are matched (~50% phase A, ~50% phase B) with randomized
-    ``t_switch ~ U(0.45, 0.55) * duration_s``:
-      1. ``OCCLUDED_THEN_EMERGED_HAZARD`` (H) vs ``EMERGED_THEN_OCCLUDED_SAFE`` (B):
-         barrier+loom -> unoccluded loom  vs  unoccluded loom -> barrier+loom.
-      2. ``RETREAT_THEN_APPROACH_HAZARD`` (H) vs ``APPROACH_THEN_RETREAT_SAFE`` (B):
-         receding -> looming in-lane      vs  looming in-lane -> receding.
+    The final ``150 ms`` (``[0.45, 0.60] s``) is **mathematically identical in
+    distribution** across both classes (same static horizontal guardrail +
+    rotating background + salt-and-pepper clutter, ZERO object events):
+      - ``LOOM_INTO_OCCLUSION_HAZARD`` (HAZARD): object looms in-lane during
+        ``[0.00, 0.45] s``, then enters the ``150 ms`` occlusion tail.
+      - ``CROSS_OR_RECEDE_INTO_OCCLUSION_SAFE`` (BENIGN): object crosses
+        laterally (50%) or recedes (50%) during ``[0.00, 0.45] s``, then enters
+        the exact same-distribution ``150 ms`` occlusion tail.
     """
     if scenario not in TEMPORAL_SCENARIO_NAMES:
         raise ValueError(f"Unknown temporal scenario {scenario!r}; expected {TEMPORAL_SCENARIO_NAMES}")
 
-    sc_offset = 50000 + TEMPORAL_SCENARIO_NAMES.index(scenario) * 10007
-    rng = np.random.default_rng(seed * 997 + sc_offset + 19)
+    sc_offset = 70000 + TEMPORAL_SCENARIO_NAMES.index(scenario) * 10007
+    rng = np.random.default_rng(seed * 997 + sc_offset + 29)
+    # Tail RNG drawn identically by distribution (independent of class/pre-tail)
+    tail_rng = np.random.default_rng(seed * 1301 + sc_offset + 41)
 
     if event_drop_rate is None:
-        event_drop_rate = float(rng.uniform(0.20, 0.35))
+        event_drop_rate = float(tail_rng.uniform(0.20, 0.35))
     if clutter_rate is None:
-        clutter_rate = float(rng.uniform(0.02, 0.05))
+        clutter_rate = float(tail_rng.uniform(0.02, 0.05))
 
-    imu_t, wx, wy, wz, yaw_rate_mag = _make_head_rotation(duration_s, 0.001, rng)
-    is_hazard = scenario in ("OCCLUDED_THEN_EMERGED_HAZARD", "RETREAT_THEN_APPROACH_HAZARD")
+    imu_t, wx, wy, wz, yaw_rate_mag = _make_head_rotation(duration_s, 0.001, tail_rng)
+    is_hazard = scenario == "LOOM_INTO_OCCLUSION_HAZARD"
+    benign_is_cross = (not is_hazard) and bool(rng.integers(0, 2) == 0)
 
-    t_switch = float(rng.uniform(0.45 * duration_s, 0.55 * duration_s))
-    ttc_lo = float(rng.uniform(0.32, 0.48))
+    ttc_lo = float(rng.uniform(0.32, 0.46))
     ttc_hi = float(rng.uniform(0.68, 0.90))
-    if scenario in ("OCCLUDED_THEN_EMERGED_HAZARD", "EMERGED_THEN_OCCLUDED_SAFE"):
-        gt_ttc = ttc_hi - (ttc_hi - ttc_lo) * (imu_t / duration_s)
-    elif scenario == "RETREAT_THEN_APPROACH_HAZARD":
+    if is_hazard:
         gt_ttc = np.where(
-            imu_t >= t_switch,
-            ttc_hi - (ttc_hi - ttc_lo) * ((imu_t - t_switch) / max(duration_s - t_switch, 1e-6)),
+            imu_t < t_occl_s,
+            ttc_hi - (ttc_hi - ttc_lo) * (imu_t / max(t_occl_s, 1e-6)),
             np.inf,
         )
     else:
-        gt_ttc = np.where(
-            imu_t < t_switch,
-            ttc_hi - (ttc_hi - ttc_lo) * (imu_t / max(t_switch, 1e-6)),
-            np.inf,
-        )
+        gt_ttc = np.full_like(imu_t, np.inf)
 
     ev_x_chunks: list[np.ndarray] = []
     ev_y_chunks: list[np.ndarray] = []
@@ -832,16 +831,18 @@ def generate_temporal_scenario(
         ev_t_chunks.append(ts)
         ev_p_chunks.append(ps)
 
-    n_bg_axis = int(rng.integers(9, 12))
+    # Background grid (drawn identically from tail_rng)
+    n_bg_axis = int(tail_rng.integers(9, 12))
     xs_g = np.linspace(12.0, IRIS_SENSOR_W - 12.0, n_bg_axis)
     ys_g = np.linspace(12.0, IRIS_SENSOR_H - 12.0, n_bg_axis)
     gxx, gyy = np.meshgrid(xs_g, ys_g)
-    bg_x = np.clip(gxx.ravel() + rng.uniform(-5.0, 5.0, size=gxx.size), 2.0, IRIS_SENSOR_W - 2.0)
-    bg_y = np.clip(gyy.ravel() + rng.uniform(-5.0, 5.0, size=gyy.size), 2.0, IRIS_SENSOR_H - 2.0)
-    bg_pol = rng.choice(np.array([-1, 1], dtype=np.int8), size=bg_x.size)
+    bg_x = np.clip(gxx.ravel() + tail_rng.uniform(-5.0, 5.0, size=gxx.size), 2.0, IRIS_SENSOR_W - 2.0)
+    bg_y = np.clip(gyy.ravel() + tail_rng.uniform(-5.0, 5.0, size=gyy.size), 2.0, IRIS_SENSOR_H - 2.0)
+    bg_pol = tail_rng.choice(np.array([-1, 1], dtype=np.int8), size=bg_x.size)
     bg_last_px = np.rint(bg_x).astype(np.int32)
     bg_last_py = np.rint(bg_y).astype(np.int32)
 
+    # Pre-tail looming / receding patch
     size_scale = float(rng.uniform(0.82, 1.18))
     hz_cx = PRINCIPAL_X + float(rng.uniform(-28.0, 28.0))
     hz_cy = PRINCIPAL_Y + float(rng.uniform(-28.0, 28.0))
@@ -856,23 +857,38 @@ def generate_temporal_scenario(
     hz_pol = rng.choice(np.array([-1, 1], dtype=np.int8), size=n_hz)
     hz_last_px = np.rint(hz_x).astype(np.int32)
     hz_last_py = np.rint(hz_y).astype(np.int32)
+    recede_div = -float(rng.uniform(0.65, 1.10))
 
-    bar_y0 = 195.0 + float(rng.uniform(-20.0, 20.0))
-    bar_thick = float(rng.uniform(6.0, 15.0))
-    bar_x_lo = float(rng.uniform(25.0, 52.0))
-    bar_x_hi = float(rng.uniform(268.0, 295.0))
-    n_bar = int(rng.integers(78, 98))
-    bar_x_base = np.linspace(bar_x_lo, bar_x_hi, n_bar) + rng.uniform(-1.5, 1.5, size=n_bar)
+    # Pre-tail lateral crossing object
+    cross_dir = float(rng.choice([-1.0, 1.0]))
+    cross_x0 = float(rng.uniform(10.0, 70.0)) if cross_dir > 0 else float(rng.uniform(250.0, 310.0))
+    cross_y0 = float(rng.choice([rng.uniform(44.0, 96.0), rng.uniform(224.0, 276.0)]))
+    cross_speed = float(rng.uniform(200.0, 420.0)) * cross_dir
+    cross_hw = float(rng.uniform(14.0, 34.0))
+    cross_hh = float(rng.uniform(12.0, 28.0))
+    n_cross = int(rng.integers(48, 72))
+    cross_px = cross_x0 + rng.uniform(-cross_hw, cross_hw, size=n_cross)
+    cross_py = cross_y0 + rng.uniform(-cross_hh, cross_hh, size=n_cross)
+    cross_pol = rng.choice(np.array([-1, 1], dtype=np.int8), size=n_cross)
+    cr_last_px = np.rint(cross_px).astype(np.int32)
+    cr_last_py = np.rint(cross_py).astype(np.int32)
+
+    # Identical-distribution occlusion guardrail (active during [t_occl_s, duration_s])
+    bar_y0 = 195.0 + float(tail_rng.uniform(-20.0, 20.0))
+    bar_thick = float(tail_rng.uniform(6.0, 15.0))
+    bar_x_lo = float(tail_rng.uniform(25.0, 52.0))
+    bar_x_hi = float(tail_rng.uniform(268.0, 295.0))
+    n_bar = int(tail_rng.integers(80, 100))
+    bar_x_base = np.linspace(bar_x_lo, bar_x_hi, n_bar) + tail_rng.uniform(-1.5, 1.5, size=n_bar)
     keep_bar = np.ones(n_bar, dtype=bool)
-    for _ in range(int(rng.integers(1, 3))):
-        g_center = float(rng.uniform(bar_x_lo + 25.0, bar_x_hi - 25.0))
-        keep_bar &= np.abs(bar_x_base - g_center) > float(rng.uniform(5.0, 13.0))
+    for _ in range(int(tail_rng.integers(1, 3))):
+        g_center = float(tail_rng.uniform(bar_x_lo + 25.0, bar_x_hi - 25.0))
+        keep_bar &= np.abs(bar_x_base - g_center) > float(tail_rng.uniform(5.0, 12.0))
     bar_x = bar_x_base[keep_bar]
-    bar_y = bar_y0 + rng.uniform(-0.5 * bar_thick, 0.5 * bar_thick, size=bar_x.size)
+    bar_y = bar_y0 + tail_rng.uniform(-0.5 * bar_thick, 0.5 * bar_thick, size=bar_x.size)
     bar_last_px = np.rint(bar_x).astype(np.int32)
     bar_last_py = np.rint(bar_y).astype(np.int32)
 
-    recede_div = -float(rng.uniform(0.65, 1.10))
     n_steps = int(round(duration_s / sim_dt_s))
     for step in range(n_steps):
         t0 = step * sim_dt_s
@@ -880,17 +896,9 @@ def generate_temporal_scenario(
         wx_i = float(np.interp(t_mid, imu_t, wx))
         wy_i = float(np.interp(t_mid, imu_t, wy))
         wz_i = float(np.interp(t_mid, imu_t, wz))
+        in_tail = t_mid >= t_occl_s
 
-        barrier_active = (
-            (scenario == "OCCLUDED_THEN_EMERGED_HAZARD" and t_mid < t_switch)
-            or (scenario == "EMERGED_THEN_OCCLUDED_SAFE" and t_mid >= t_switch)
-        )
-        receding_active = (
-            (scenario == "RETREAT_THEN_APPROACH_HAZARD" and t_mid < t_switch)
-            or (scenario == "APPROACH_THEN_RETREAT_SAFE" and t_mid >= t_switch)
-        )
-
-        # Background rotational flow
+        # Background rotational flow (identical distribution in tail)
         vx_b, vy_b = pinhole_rotational_flow(bg_x, bg_y, wx_i, wy_i, wz_i)
         bg_x += vx_b * sim_dt_s
         bg_y += vy_b * sim_dt_s
@@ -902,58 +910,73 @@ def generate_temporal_scenario(
             bg_last_py[oob_b] = np.rint(bg_y[oob_b]).astype(np.int32)
         px_b = np.clip(np.rint(bg_x).astype(np.int32), 0, IRIS_SENSOR_W - 1)
         py_b = np.clip(np.rint(bg_y).astype(np.int32), 0, IRIS_SENSOR_H - 1)
-        moved_b = ((px_b != bg_last_px) | (py_b != bg_last_py)) & (np.hypot(px_b - hz_cx, py_b - hz_cy) >= hz_r_respawn)
+        moved_b = (px_b != bg_last_px) | (py_b != bg_last_py)
+        if not in_tail and (is_hazard or not benign_is_cross):
+            moved_b &= np.hypot(px_b - hz_cx, py_b - hz_cy) >= hz_r_respawn
         if np.any(moved_b):
             _emit_pts(bg_x[moved_b], bg_y[moved_b], t0, bg_pol[moved_b], vx_b[moved_b], vy_b[moved_b])
             bg_last_px[moved_b] = px_b[moved_b]
             bg_last_py[moved_b] = py_b[moved_b]
 
-        # Hazard radial flow (looming vs receding depending on phase)
-        vx_rh, vy_rh = pinhole_rotational_flow(hz_x, hz_y, wx_i, wy_i, wz_i)
-        if receding_active:
-            div_cur = recede_div
+        if not in_tail:
+            if is_hazard or (not benign_is_cross):
+                vx_rh, vy_rh = pinhole_rotational_flow(hz_x, hz_y, wx_i, wy_i, wz_i)
+                div_cur = (1.0 / max(float(np.interp(t_mid, imu_t, gt_ttc)), 0.25)) if is_hazard else recede_div
+                vxh = vx_rh + (hz_x - hz_cx) * div_cur
+                vyh = vy_rh + (hz_y - hz_cy) * div_cur
+                hz_x += vxh * sim_dt_s
+                hz_y += vyh * sim_dt_s
+                in_fov = (hz_x >= 0.0) & (hz_x < IRIS_SENSOR_W) & (hz_y >= 0.0) & (hz_y < IRIS_SENSOR_H)
+                px_h = np.clip(np.rint(hz_x).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+                py_h = np.clip(np.rint(hz_y).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+                moved_h = in_fov & ((px_h != hz_last_px) | (py_h != hz_last_py))
+                if np.any(moved_h):
+                    _emit_pts(hz_x[moved_h], hz_y[moved_h], t0, hz_pol[moved_h], vxh[moved_h], vyh[moved_h])
+                    hz_last_px[moved_h] = px_h[moved_h]
+                    hz_last_py[moved_h] = py_h[moved_h]
+                rad = np.hypot(hz_x - hz_cx, hz_y - hz_cy)
+                respawn = (~in_fov) | (rad > hz_r_respawn) | (rad < 8.0 * size_scale)
+                if np.any(respawn):
+                    a = rng.uniform(0.0, 2.0 * np.pi, size=int(np.sum(respawn)))
+                    r = rng.uniform(hz_r_min, 0.65 * hz_r_max, size=a.size)
+                    hz_x[respawn] = hz_cx + r * np.cos(a)
+                    hz_y[respawn] = hz_cy + r * np.sin(a)
+                    hz_last_px[respawn] = np.rint(hz_x[respawn]).astype(np.int32)
+                    hz_last_py[respawn] = np.rint(hz_y[respawn]).astype(np.int32)
+            else:
+                vx_rc, vy_rc = pinhole_rotational_flow(cross_px, cross_py, wx_i, wy_i, wz_i)
+                vxc = vx_rc + cross_speed
+                cross_px += vxc * sim_dt_s
+                cross_py += vy_rc * sim_dt_s
+                oob_c = (cross_px < 0.0) | (cross_px >= IRIS_SENSOR_W)
+                if np.any(oob_c):
+                    cross_px[oob_c] = np.mod(cross_px[oob_c], float(IRIS_SENSOR_W))
+                    cr_last_px[oob_c] = np.rint(cross_px[oob_c]).astype(np.int32)
+                off_y = np.abs(cross_py - cross_y0) > max(20.0, 1.2 * cross_hh)
+                if np.any(off_y):
+                    cross_py[off_y] = cross_y0 + rng.uniform(-cross_hh, cross_hh, size=int(np.sum(off_y)))
+                    cr_last_py[off_y] = np.rint(cross_py[off_y]).astype(np.int32)
+                px_c = np.clip(np.rint(cross_px).astype(np.int32), 0, IRIS_SENSOR_W - 1)
+                py_c = np.clip(np.rint(cross_py).astype(np.int32), 0, IRIS_SENSOR_H - 1)
+                mv_c = (px_c != cr_last_px) | (py_c != cr_last_py)
+                if np.any(mv_c):
+                    _emit_pts(cross_px[mv_c], cross_py[mv_c], t0, cross_pol[mv_c], vxc[mv_c], vy_rc[mv_c])
+                    cr_last_px[mv_c] = px_c[mv_c]
+                    cr_last_py[mv_c] = py_c[mv_c]
         else:
-            ttc_i = float(np.interp(t_mid, imu_t, gt_ttc))
-            div_cur = 1.0 / max(ttc_i, 0.25)
-        vx_l = (hz_x - hz_cx) * div_cur
-        vy_l = (hz_y - hz_cy) * div_cur
-        vxh = vx_rh + vx_l
-        vyh = vy_rh + vy_l
-        hz_x += vxh * sim_dt_s
-        hz_y += vyh * sim_dt_s
-        in_fov = (hz_x >= 0.0) & (hz_x < IRIS_SENSOR_W) & (hz_y >= 0.0) & (hz_y < IRIS_SENSOR_H)
-        vis_h = in_fov & (hz_y < (bar_y0 - 0.5 * bar_thick)) if barrier_active else in_fov
-        px_h = np.clip(np.rint(hz_x).astype(np.int32), 0, IRIS_SENSOR_W - 1)
-        py_h = np.clip(np.rint(hz_y).astype(np.int32), 0, IRIS_SENSOR_H - 1)
-        moved_h = vis_h & ((px_h != hz_last_px) | (py_h != hz_last_py))
-        if np.any(moved_h):
-            _emit_pts(hz_x[moved_h], hz_y[moved_h], t0, hz_pol[moved_h], vxh[moved_h], vyh[moved_h])
-            hz_last_px[moved_h] = px_h[moved_h]
-            hz_last_py[moved_h] = py_h[moved_h]
-        rad = np.hypot(hz_x - hz_cx, hz_y - hz_cy)
-        respawn = (~in_fov) | (rad > hz_r_respawn) | (rad < 8.0 * size_scale)
-        if np.any(respawn):
-            a = rng.uniform(0.0, 2.0 * np.pi, size=int(np.sum(respawn)))
-            r = rng.uniform(hz_r_min, 0.65 * hz_r_max, size=a.size)
-            hz_x[respawn] = hz_cx + r * np.cos(a)
-            hz_y[respawn] = hz_cy + r * np.sin(a)
-            hz_last_px[respawn] = np.rint(hz_x[respawn]).astype(np.int32)
-            hz_last_py[respawn] = np.rint(hz_y[respawn]).astype(np.int32)
-
-        # Static horizontal guardrail
-        if barrier_active:
+            # Identical-distribution 150 ms static-barrier occlusion tail (ZERO object events)
             vx_rb, vy_rb = pinhole_rotational_flow(bar_x, bar_y, wx_i, wy_i, wz_i)
             bar_x = bar_x + vx_rb * sim_dt_s
             bar_y = bar_y + vy_rb * sim_dt_s
             oob_bar = ~((bar_x >= bar_x_lo) & (bar_x <= bar_x_hi) & (bar_y >= 0.0) & (bar_y < IRIS_SENSOR_H))
             if np.any(oob_bar):
-                bar_x[oob_bar] = rng.uniform(bar_x_lo, bar_x_hi, size=int(np.sum(oob_bar)))
-                bar_y[oob_bar] = bar_y0 + rng.uniform(-0.5 * bar_thick, 0.5 * bar_thick, size=int(np.sum(oob_bar)))
+                bar_x[oob_bar] = tail_rng.uniform(bar_x_lo, bar_x_hi, size=int(np.sum(oob_bar)))
+                bar_y[oob_bar] = bar_y0 + tail_rng.uniform(-0.5 * bar_thick, 0.5 * bar_thick, size=int(np.sum(oob_bar)))
                 bar_last_px[oob_bar] = np.rint(bar_x[oob_bar]).astype(np.int32)
                 bar_last_py[oob_bar] = np.rint(bar_y[oob_bar]).astype(np.int32)
             far_y = np.abs(bar_y - bar_y0) > max(12.0, bar_thick)
             if np.any(far_y):
-                bar_y[far_y] = bar_y0 + rng.uniform(-0.5 * bar_thick, 0.5 * bar_thick, size=int(np.sum(far_y)))
+                bar_y[far_y] = bar_y0 + tail_rng.uniform(-0.5 * bar_thick, 0.5 * bar_thick, size=int(np.sum(far_y)))
                 bar_last_py[far_y] = np.rint(bar_y[far_y]).astype(np.int32)
             px_br = np.clip(np.rint(bar_x).astype(np.int32), 0, IRIS_SENSOR_W - 1)
             py_br = np.clip(np.rint(bar_y).astype(np.int32), 0, IRIS_SENSOR_H - 1)
@@ -969,15 +992,15 @@ def generate_temporal_scenario(
     all_p = np.concatenate(ev_p_chunks)
 
     if event_drop_rate > 0.0:
-        keep = rng.random(all_t.size) >= event_drop_rate
+        keep = tail_rng.random(all_t.size) >= event_drop_rate
         all_x, all_y, all_t, all_p = all_x[keep], all_y[keep], all_t[keep], all_p[keep]
 
     if clutter_rate > 0.0:
         n_clutter = max(1, int(round(all_t.size * clutter_rate)))
-        all_x = np.concatenate([all_x, rng.integers(0, IRIS_SENSOR_W, size=n_clutter, dtype=np.uint16)])
-        all_y = np.concatenate([all_y, rng.integers(0, IRIS_SENSOR_H, size=n_clutter, dtype=np.uint16)])
-        all_t = np.concatenate([all_t, rng.integers(0, int(round(duration_s * 1e6)), size=n_clutter, dtype=np.int64)])
-        all_p = np.concatenate([all_p, rng.choice(np.array([-1, 1], dtype=np.int8), size=n_clutter)])
+        all_x = np.concatenate([all_x, tail_rng.integers(0, IRIS_SENSOR_W, size=n_clutter, dtype=np.uint16)])
+        all_y = np.concatenate([all_y, tail_rng.integers(0, IRIS_SENSOR_H, size=n_clutter, dtype=np.uint16)])
+        all_t = np.concatenate([all_t, tail_rng.integers(0, int(round(duration_s * 1e6)), size=n_clutter, dtype=np.int64)])
+        all_p = np.concatenate([all_p, tail_rng.choice(np.array([-1, 1], dtype=np.int8), size=n_clutter)])
 
     order = np.argsort(all_t, kind="mergesort")
     return RelationalStream(
