@@ -991,16 +991,38 @@ def generate_temporal_scenario(
     all_t = np.concatenate(ev_t_chunks)
     all_p = np.concatenate(ev_p_chunks)
 
+    # Split [0, t_occl_s) and [t_occl_s, duration_s] so pre-tail event count and
+    # RNG draws can NEVER leak into the identical 150 ms occlusion tail.
+    t_occl_us = int(round(t_occl_s * 1e6))
+    dur_us = int(round(duration_s * 1e6))
+    pre_mask = all_t < t_occl_us
+    tail_mask = ~pre_mask
+    pre_x, pre_y, pre_t, pre_p = all_x[pre_mask], all_y[pre_mask], all_t[pre_mask], all_p[pre_mask]
+    tl_x, tl_y, tl_t, tl_p = all_x[tail_mask], all_y[tail_mask], all_t[tail_mask], all_p[tail_mask]
+
     if event_drop_rate > 0.0:
-        keep = tail_rng.random(all_t.size) >= event_drop_rate
-        all_x, all_y, all_t, all_p = all_x[keep], all_y[keep], all_t[keep], all_p[keep]
+        keep_pre = rng.random(pre_t.size) >= event_drop_rate
+        pre_x, pre_y, pre_t, pre_p = pre_x[keep_pre], pre_y[keep_pre], pre_t[keep_pre], pre_p[keep_pre]
+        keep_tl = tail_rng.random(tl_t.size) >= event_drop_rate
+        tl_x, tl_y, tl_t, tl_p = tl_x[keep_tl], tl_y[keep_tl], tl_t[keep_tl], tl_p[keep_tl]
 
     if clutter_rate > 0.0:
-        n_clutter = max(1, int(round(all_t.size * clutter_rate)))
-        all_x = np.concatenate([all_x, tail_rng.integers(0, IRIS_SENSOR_W, size=n_clutter, dtype=np.uint16)])
-        all_y = np.concatenate([all_y, tail_rng.integers(0, IRIS_SENSOR_H, size=n_clutter, dtype=np.uint16)])
-        all_t = np.concatenate([all_t, tail_rng.integers(0, int(round(duration_s * 1e6)), size=n_clutter, dtype=np.int64)])
-        all_p = np.concatenate([all_p, tail_rng.choice(np.array([-1, 1], dtype=np.int8), size=n_clutter)])
+        n_clut_pre = max(1, int(round(pre_t.size * clutter_rate)))
+        pre_x = np.concatenate([pre_x, rng.integers(0, IRIS_SENSOR_W, size=n_clut_pre, dtype=np.uint16)])
+        pre_y = np.concatenate([pre_y, rng.integers(0, IRIS_SENSOR_H, size=n_clut_pre, dtype=np.uint16)])
+        pre_t = np.concatenate([pre_t, rng.integers(0, max(1, t_occl_us), size=n_clut_pre, dtype=np.int64)])
+        pre_p = np.concatenate([pre_p, rng.choice(np.array([-1, 1], dtype=np.int8), size=n_clut_pre)])
+
+        n_clut_tl = max(1, int(round(tl_t.size * clutter_rate)))
+        tl_x = np.concatenate([tl_x, tail_rng.integers(0, IRIS_SENSOR_W, size=n_clut_tl, dtype=np.uint16)])
+        tl_y = np.concatenate([tl_y, tail_rng.integers(0, IRIS_SENSOR_H, size=n_clut_tl, dtype=np.uint16)])
+        tl_t = np.concatenate([tl_t, tail_rng.integers(t_occl_us, dur_us + 1, size=n_clut_tl, dtype=np.int64)])
+        tl_p = np.concatenate([tl_p, tail_rng.choice(np.array([-1, 1], dtype=np.int8), size=n_clut_tl)])
+
+    all_x = np.concatenate([pre_x, tl_x])
+    all_y = np.concatenate([pre_y, tl_y])
+    all_t = np.concatenate([pre_t, tl_t])
+    all_p = np.concatenate([pre_p, tl_p])
 
     order = np.argsort(all_t, kind="mergesort")
     return RelationalStream(

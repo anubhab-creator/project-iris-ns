@@ -58,16 +58,16 @@ All models receive the exact same 13 Stage 1 features (`TRAIN_SEEDS = 0..14`). I
 
 ### Phase 1A-Temporal — Identical `150 ms` Occlusion Tail (5 Disjoint Splits, `n = 120` Unseen Clips)
 
-The final `150 ms` (`[0.45, 0.60] s`, 15 frames) are **mathematically identical in distribution** across `LOOM_INTO_OCCLUSION_HAZARD` and `CROSS_OR_RECEDE_INTO_OCCLUSION_SAFE` (static horizontal guardrail + rotating background + clutter, zero object events). All 4 models are **un-poisoned** and evaluated strictly on their final `150 ms` tail decision under `20–35%` event drop and matched `20%` feature/symbol dropout:
+The final `150 ms` (`[0.45, 0.60] s`, 15 frames) use **independent pre-tail/tail drop and clutter RNG draws** (`Cohen's d = +0.0019` on raw tail event count across `n = 250 + 250`: Hazard `9,901.06` vs. Benign `9,898.64`) across `LOOM_INTO_OCCLUSION_HAZARD` and `CROSS_OR_RECEDE_INTO_OCCLUSION_SAFE`. All 4 models are **un-poisoned** and evaluated strictly on their final `150 ms` tail decision under `20–35%` event drop and matched `20%` feature/symbol dropout (`CompactElmanRnnBaseline` reported across 5 canonicalized-QR init seeds `2028..2032`):
 
 | Model | Acc (`mean±std`) | Recall | F1 (`mean±std`, min) | FPR (`mean±std`, max) | Memory (INT8) | MACs / Formal WCET |
 |---|---:|---:|---:|---:|---:|---|
 | Stateless 2L MLP (static-train, tail) | `50.0 ± 0.0%` | `0.0 ± 0.0%` | `0.0 ± 0.0%` (`0.0`) | `0.0 ± 0.0%` (`0.0`) | `310 B` | `224` / None |
-| 3-Frame Stacked MLP (tail, `30 ms`) | `56.7 ± 8.6%` | `78.3 ± 6.7%` | `64.5 ± 5.9%` (`57.1`) | `65.0 ± 15.3%` (`91.7`) | `726 B` | `640` / None |
-| Compact Stateful Elman RNN (BPTT) | `77.5 ± 4.2%` | `73.3 ± 9.7%` | `76.3 ± 5.1%` (`69.6`) | `18.3 ± 6.2%` (`25.0`) | **`402 B`** | `312` / None |
-| **IRIS-NS (`8 KB` VFT + `796 B` WFST)** | **`78.3 ± 7.6%`** | **`73.3 ± 12.2%`** | **`76.8 ± 8.8%`** (`66.7`) | **`16.7 ± 7.5%`** (`25.0`) | `10,012 B` | **`0` / `≤ 140 cyc`** |
+| 3-Frame Stacked MLP (tail, `30 ms`) | `67.5 ± 6.1%` | `66.7 ± 10.5%` | `67.0 ± 6.7%` (`58.3`) | `31.7 ± 9.7%` (`41.7`) | `726 B` | `640` / None |
+| Compact Stateful Elman RNN (5-seed BPTT) | **`78.5 ± 5.7%`** | **`72.7 ± 15.4%`** | **`76.1 ± 9.2%`** (`60.5`) | **`15.7 ± 6.8%`** (`23.3`) | **`402 B`** | `312` / None |
+| **IRIS-NS (`8 KB` VFT + `796 B` WFST)** | `73.3 ± 12.5%` | `63.3 ± 17.2%` | `69.8 ± 14.3%` (`45.5`) | `16.7 ± 13.9%` (`41.7`) | `10,012 B` | **`0` / `≤ 140 cyc`** |
 
-*Honest head-to-head note:* Stateless and short-window (`30 ms`) tail classifiers fail cleanly on the identical `150 ms` tail (`50.0%` and `56.7%` Acc). Against a fair, un-poisoned stateful Elman RNN (`402 B` INT8, `312` MACs/frame), IRIS-NS achieves slightly higher Acc (`+0.8 pp`), higher F1 (`+0.5 pp`), and lower FPR (`-1.6 pp`) with **`0` stalls**, **`0` multipliers**, formally proven unbounded `WCET ≤ 140 cyc`, and zero-retrain editable grammar rules — at the cost of `24.9×` more RAM (`10,012 B` vs. `402 B`).
+*Honest head-to-head note:* Per-seed 5-split RNN F1 means are `[78.2, 60.5, 78.3, 88.9, 74.5]%` (worst single split F1 `44.4%`, FPR `41.7%`). With zero tail leakage, IRIS-NS and the `402 B` 5-seed Elman RNN overlap within `1σ` (`F1 69.8 ± 14.3%` vs. `76.1 ± 9.2%`, `FPR 16.7%` vs. `15.7%`): the RNN wins on memory (`24.9×` smaller) and mean accuracy (`+5.2 pp`), while IRIS-NS offers **`0` stalls**, **`0` multipliers**, formally proven unbounded `WCET ≤ 140 cyc`, and zero-retrain editable grammar rules.
 
 ### Phase 1B — Synthesizable RTL, Formal Verification & UPduino v3.1 P&R
 
@@ -78,10 +78,10 @@ The final `150 ms` (`[0.45, 0.60] s`, 15 frames) are **mathematically identical 
 | SymbiYosys `token_ring_buf` (`prove` + `cover`) | `fill ≤ 128`, `rd_valid`, ptr inv + **symbolic 64-bit FIFO data integrity** | unbounded k-induction | PASS |
 | SymbiYosys `wfst_parser` (`prove` + `cover`) | `f_rem' < f_rem` (0 loops `∀t≥0`), **`WCET ≤ 140 cyc`** (`5.83 µs @ 24 MHz`, `11.67 µs @ 12 MHz`), `stalls = 0` | unbounded k-induction | PASS |
 | Negative formal fault-injection checks | Injected `ST_SCAN_REQ` stall AND 1-bit `rd_data ^ 1` flip both rejected | must FAIL | PASS |
-| UPduino v3.1 `.pcf` 5-seed P&R (`12 MHz` gate) | `icetime` `23.75 / 24.34 / 24.60 MHz` (min/med/max); worst slack **`+41.22 ns @ 12 MHz`** (`-0.44 ns @ 24 MHz`) | `≥ 12.0 MHz` (native osc.) | PASS |
-| Pin-wrapped UP5K resources (`seed 1`) | `1,681` `SB_LUT4` / `2,234` `ICESTORM_LC` / `7` `SB_RAM40_4K` / `25` `SB_IO` | `5,280` / `5,280` / `30` / `39` | PASS |
+| UPduino v3.1 `.pcf` 5-seed P&R (`12 MHz` gate) | `icetime` `23.14 / 23.34 / 23.91 MHz` (min/med/max); worst slack **`+40.12 ns @ 12 MHz`** (`-1.54 ns @ 24 MHz`) | `≥ 12.0 MHz` (native osc.) | PASS |
+| Pin-wrapped UP5K resources (`seed 1`) | `1,631` `SB_LUT4` / `2,183` `ICESTORM_LC` / `7` `SB_RAM40_4K` / `25` `SB_IO` | `5,280` / `5,280` / `30` / `39` | PASS |
 
-*(See the latest green GitHub Actions run for exact live Patch 4 formal runtimes and 5-seed P&R numbers.)*
+*(See the latest green GitHub Actions run for exact Patch 5.1 formal runtimes and 5-seed P&R numbers.)*
 
 ## Phase 1C — Video-to-DVS Proxy & Real DSEC-Detection Status
 

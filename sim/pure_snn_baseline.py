@@ -591,8 +591,9 @@ class CompactElmanRnnBaseline:
         rng = np.random.default_rng(self.seed)
         h = self.hidden_dim
         self.w_xh = rng.normal(0.0, 1.0 / np.sqrt(NUM_FEATURES), size=(NUM_FEATURES, h))
-        # Orthogonal-ish scaled recurrence keeps gradients healthy over 15+ frames
-        q, _ = np.linalg.qr(rng.normal(0.0, 1.0, size=(h, h)))
+        # Canonicalize QR sign ambiguity across Windows/Linux BLAS/LAPACK builds
+        q, r = np.linalg.qr(rng.normal(0.0, 1.0, size=(h, h)))
+        q = q * np.where(np.diag(r) >= 0.0, 1.0, -1.0)
         self.w_hh = 0.85 * q
         self.b_h = np.zeros(h, dtype=np.float64)
         self.w_hy = rng.normal(0.0, 1.0 / np.sqrt(h), size=(h, 1))
@@ -604,39 +605,42 @@ class CompactElmanRnnBaseline:
         b1_a, b2_a, eps = 0.9, 0.999, 1e-8
         inv_s = 1.0 / max(1, len(seqs_n))
 
+        # Full-batch vectorized BPTT over [T, B, F] (exact same math, ~25x faster)
+        B = len(seqs_n)
+        T = seqs_n[0].shape[0]
+        assert all(s.shape[0] == T for s in seqs_n), "All training sequences must share length T"
+        X_batch = np.stack(seqs_n, axis=1)  # [T, B, F]
+        y_vec = np.asarray(labels, dtype=np.float64)  # [B]
+        tail_start = max(0, T - tail_frames)
+        tail_scale = 1.0 / max(1, T - tail_start)
+
         for epoch in range(1, self.epochs + 1):
+            hs = np.zeros((T + 1, B, h), dtype=np.float64)
+            ps = np.zeros((T, B), dtype=np.float64)
+            for t in range(T):
+                hs[t + 1] = np.tanh(X_batch[t] @ self.w_xh + hs[t] @ self.w_hh + self.b_h)
+            z_tail = np.clip(hs[tail_start + 1 :] @ self.w_hy + self.b_y, -20.0, 20.0)[..., 0]
+            ps[tail_start:] = 1.0 / (1.0 + np.exp(-z_tail))
+
             dw_xh = np.zeros_like(self.w_xh)
             dw_hh = np.zeros_like(self.w_hh)
             db_h = np.zeros_like(self.b_h)
             dw_hy = np.zeros_like(self.w_hy)
             db_y = np.zeros_like(self.b_y)
+            dh_next = np.zeros((B, h), dtype=np.float64)
 
-            for X, y in zip(seqs_n, labels):
-                T = X.shape[0]
-                tail_start = max(0, T - tail_frames)
-                hs = np.zeros((T + 1, h), dtype=np.float64)
-                ps = np.zeros(T, dtype=np.float64)
-                for t in range(T):
-                    hs[t + 1] = np.tanh(X[t] @ self.w_xh + hs[t] @ self.w_hh + self.b_h)
-                    if t >= tail_start:
-                        z = float(np.clip((hs[t + 1] @ self.w_hy + self.b_y)[0], -20.0, 20.0))
-                        ps[t] = 1.0 / (1.0 + np.exp(-z))
-
-                # Un-poisoned BPTT: loss computed ONLY on the final tail window
-                dh_next = np.zeros(h, dtype=np.float64)
-                tail_scale = 1.0 / max(1, T - tail_start)
-                for t in range(T - 1, -1, -1):
-                    dh = dh_next
-                    if t >= tail_start:
-                        dz = (ps[t] - y) * tail_scale
-                        dw_hy += np.outer(hs[t + 1], dz)
-                        db_y += dz
-                        dh = dh + self.w_hy[:, 0] * dz
-                    dtanh = dh * (1.0 - hs[t + 1] * hs[t + 1])
-                    dw_xh += np.outer(X[t], dtanh)
-                    dw_hh += np.outer(hs[t], dtanh)
-                    db_h += dtanh
-                    dh_next = dtanh @ self.w_hh.T
+            for t in range(T - 1, -1, -1):
+                dh = dh_next
+                if t >= tail_start:
+                    dz = (ps[t] - y_vec) * tail_scale  # [B]
+                    dw_hy += (hs[t + 1].T @ dz)[:, None]
+                    db_y += np.sum(dz)
+                    dh = dh + dz[:, None] * self.w_hy.T
+                dtanh = dh * (1.0 - hs[t + 1] * hs[t + 1])  # [B, h]
+                dw_xh += X_batch[t].T @ dtanh
+                dw_hh += hs[t].T @ dtanh
+                db_h += np.sum(dtanh, axis=0)
+                dh_next = dtanh @ self.w_hh.T
 
             grads = [
                 dw_xh * inv_s + self.l2_reg * self.w_xh,

@@ -14,7 +14,7 @@ ALL models are scored strictly on their final ``150 ms`` tail decision under
   1. Stateless 2L MLP (static-trained, tail) — 310 B INT8 (clean static TRAIN_SEEDS)
   2. 3-Frame Stacked MLP (tail) — 726 B INT8 (clean tail windows of temporal TRAIN_SEEDS)
   3. Compact Stateful Elman RNN (13->12->1) — 402 B INT8 (un-poisoned sequence BPTT on tail loss)
-  4. IRIS-NS (8 KB high-SNR rho^1 VFT + bit-exact 772 B WFST, 0 multipliers, <= 140 cyc WCET)
+  4. IRIS-NS (8 KB high-SNR rho^1 VFT + bit-exact 796 B WFST, 0 multipliers, <= 140 cyc WCET)
 """
 
 from __future__ import annotations
@@ -254,6 +254,8 @@ def save_temporal_plot(
 
 
 def main() -> int:
+    rnn_seeds = (2028, 2029, 2030, 2031, 2032)
+
     static_train = _load_static_train(TRAIN_SEEDS, duration_s=0.50)
     mlp_static = CompactMlpBaseline()
     mlp_static.fit(static_train)
@@ -262,26 +264,62 @@ def main() -> int:
     temp_train_pairs = [(obs, hz) for _, _, hz, obs in temp_train]
     mlp_stack3 = StackedMlpBaseline()
     mlp_stack3.fit(temp_train_pairs, tail_frames=TAIL_FRAMES)
-    rnn = CompactElmanRnnBaseline()
-    rnn.fit(temp_train_pairs, tail_frames=TAIL_FRAMES)
+
+    rnns = []
+    for sd in rnn_seeds:
+        r = CompactElmanRnnBaseline(seed=sd)
+        r.fit(temp_train_pairs, tail_frames=TAIL_FRAMES)
+        rnns.append(r)
 
     wfst_tmp = WfstParser()
     iris_bytes = VFT_BYTES + wfst_tmp.total_bytes + RING_BUFFER_BYTES
 
+    split_cache = [_load_temporal_split(sp_seeds, duration_s=IDENTICAL_TAIL_DURATION_S) for sp_seeds in TEMPORAL_TEST_SPLITS]
+
+    # Run primary models (with RNN seed 2028) + collect 5-seed RNN stats across all 5 splits
     all_sums: dict[str, list[dict[str, float]]] = {k: [] for k in ("mlp_static", "mlp_stack3", "rnn", "iris")}
     all_trials: list[TemporalTrialResult] = []
-    for sp_seeds in TEMPORAL_TEST_SPLITS:
-        td = _load_temporal_split(sp_seeds, duration_s=IDENTICAL_TAIL_DURATION_S)
-        tr, sm = run_temporal_split(td, mlp_static, mlp_stack3, rnn, drop_prob=0.20, tail_frames=TAIL_FRAMES)
+    for td in split_cache:
+        tr, sm = run_temporal_split(td, mlp_static, mlp_stack3, rnns[0], drop_prob=0.20, tail_frames=TAIL_FRAMES)
         all_trials.extend(tr)
         for k in all_sums:
             all_sums[k].append(sm[k])
 
+    rnn_seed_means: dict[str, list[float]] = {k: [] for k in ("acc", "recall", "precision", "f1", "fpr")}
+    rnn_seed_min_f1: list[float] = []
+    rnn_seed_max_fpr: list[float] = []
+    for r in rnns:
+        per_split = []
+        for td in split_cache:
+            r_trials = []
+            for sc, seed, is_hz, obs_seq in td:
+                base_seed = 75_000 + seed * 19 + TEMPORAL_SCENARIO_NAMES.index(sc)
+                pred = r.predict_tail(obs_seq, tail_frames=TAIL_FRAMES, drop_prob=0.20, rng=np.random.default_rng(base_seed))
+                r_trials.append(TemporalTrialResult(sc, seed, is_hz, False, False, pred, False, 0))
+            per_split.append(_summarize(r_trials, "rnn_pred"))
+        r_agg = _aggregate(per_split)
+        for k in rnn_seed_means:
+            rnn_seed_means[k].append(r_agg[k][0])
+        rnn_seed_min_f1.append(r_agg["f1"][2])
+        rnn_seed_max_fpr.append(r_agg["fpr"][3])
+
     aggs = {k: _aggregate(v) for k, v in all_sums.items()}
-    print("=== Project IRIS-NS (Patch 5) — Identical-Tail Temporal Benchmark (5 Splits, n=120) ===")
+    rnn_5seed = {
+        k: (
+            float(np.mean(v)),
+            float(np.std(v, ddof=0)),
+            float(np.min(v)),
+            float(np.max(v)),
+        )
+        for k, v in rnn_seed_means.items()
+    }
+    aggs["rnn"] = rnn_5seed
+
+    print("=== Project IRIS-NS (Patch 5.1) — Identical-Tail Temporal Benchmark (5 Splits, n=120) ===")
     print(f"Static train   : seeds {TRAIN_SEEDS[0]}..{TRAIN_SEEDS[-1]} ({len(static_train)} clips)")
     print(f"Temporal train : seeds {TEMPORAL_TRAIN_SEEDS[0]}..{TEMPORAL_TRAIN_SEEDS[-1]} ({len(temp_train)} clips)")
-    print(f"Test splits    : 5 disjoint blocks ({len(all_trials)} unseen clips) | identical 150 ms tail | matched 20% drop")
+    print(f"Test splits    : 5 disjoint blocks ({len(all_trials)} unseen clips) | split-clutter 150 ms tail | matched 20% drop")
+    print(f"RNN init seeds : {list(rnn_seeds)} (canonicalized QR sign)")
     print(f"WFST stats     : states={wfst_tmp.num_states}, edges={wfst_tmp.num_edges}, active={wfst_tmp.total_bytes} B, stalls={sum(t.syntax_stalls for t in all_trials)}")
     print()
     hdr = f"{'Model':38s} | {'Acc':>11s} | {'Recall':>11s} | {'F1 (mean+-std, min)':>22s} | {'FPR (mean+-std, max)':>21s} | {'Mem (INT8)':>10s}"
@@ -290,7 +328,7 @@ def main() -> int:
     names = {
         "mlp_static": ("Stateless 2L MLP (static-train, tail)", f"{mlp_static.memory_bytes_int8} B"),
         "mlp_stack3": ("3-Frame Stacked MLP (tail, 30 ms)", f"{mlp_stack3.memory_bytes_int8} B"),
-        "rnn": (f"Compact Stateful Elman RNN ({rnn.macs_per_frame} MACs)", f"{rnn.memory_bytes_int8} B"),
+        "rnn": (f"Compact Elman RNN (5-seed, {rnns[0].macs_per_frame} MACs)", f"{rnns[0].memory_bytes_int8} B"),
         "iris": ("IRIS-NS (VFT+WFST, 0 MACs, <=140 cyc)", f"{iris_bytes} B"),
     }
     for k in ("mlp_static", "mlp_stack3", "rnn", "iris"):
@@ -301,6 +339,7 @@ def main() -> int:
             f"| {f[0]:5.1f}+-{f[1]:4.1f}% (min {f[2]:4.1f}) "
             f"| {fp[0]:5.1f}+-{fp[1]:4.1f}% (max {fp[3]:4.1f}) | {mem_s:>10s}"
         )
+    print(f"\nRNN 5-seed per-seed F1 means: {[round(x, 1) for x in rnn_seed_means['f1']]} | worst split F1={min(rnn_seed_min_f1):.1f}%, worst split FPR={max(rnn_seed_max_fpr):.1f}%")
 
     out_plot = REPO_ROOT / "sim" / "phase1a_temporal.png"
     save_temporal_plot(
@@ -308,7 +347,7 @@ def main() -> int:
         {
             "mlp_static": f"{mlp_static.memory_bytes_int8} B INT8",
             "mlp_stack3": f"{mlp_stack3.memory_bytes_int8} B INT8",
-            "rnn": f"{rnn.memory_bytes_int8} B INT8",
+            "rnn": f"{rnns[0].memory_bytes_int8} B INT8",
             "iris": f"{iris_bytes} B",
         },
         out_plot,
