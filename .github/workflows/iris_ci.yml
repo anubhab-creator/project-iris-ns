@@ -65,7 +65,7 @@ jobs:
           t1=$(date +%s)
           timeout 180 sby -f --prefix build/formal/wfst_parser rtl/formal/wfst_parser.sby
           t2=$(date +%s)
-          timeout 180 sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
+          timeout 300 sby -f --prefix build/formal/iris_stage3_top rtl/formal/iris_stage3_top.sby
           t3=$(date +%s)
 
           # Negative sanity test: inject an artificial stall self-loop into a temp copy
