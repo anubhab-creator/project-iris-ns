@@ -21,7 +21,8 @@ Event-Driven Neuromorphic Vision & Bounded Neuro-Symbolic Scene-Graph Parser.
 - `sim/pure_snn_baseline.py` — Fair same-feature 13-input baselines trained strictly on clean splits: ternary LIF `PureSnnBaseline` (`60 B`), `CompactMlpBaseline` (`13→16→1`, `241` params, `310 B` INT8), `StackedMlpBaseline` (`39→16→1`, `726 B` INT8), and un-poisoned BPTT `CompactElmanRnnBaseline` (`13→12→1`, `402 B` INT8, `312` MACs/frame).
 - `sim/run_phase1a_ablation.py` & `sim/run_phase1a_temporal.py` — 5-split static and order-dependent temporal ablation runners generating `sim/phase1a_ablation.png` and `sim/phase1a_temporal.png`.
 - `sim/dsec_loader.py`, `sim/run_phase1c_dsec.py`, `sim/video_to_events.py`, `sim/run_video_demo.py` — Phase 1C DSEC-Detection loader (with RANSAC ego-motion fallback) and log-intensity video-to-DVS emulator + annotated MP4 runner.
-- `tests/` — Automated `pytest` suite (`test_formal.py`, `test_phase0.py`, `test_phase1a.py`, `test_phase1b.py`, `test_phase1c.py`, `test_video_pipeline.py`).
+- `sim/evimo2_loader.py`, `sim/run_phase2a_evimo2.py` — Phase 2A real EV-IMO2v2 loader (`640×480 → 320×320` ray-invariant crop+scale, `R_cam_imu = diag(-1,-1,+1)` IMU alignment, `60 Hz` Vicon depth/mask TTC GT, opt-in causal `3×3` DVS BAF) and held-out `train/ → eval/` benchmark runner.
+- `tests/` — Automated `pytest` suite (`test_formal.py`, `test_phase0.py`, `test_phase1a.py`, `test_phase1b.py`, `test_phase1c.py`, `test_video_pipeline.py`, `test_evimo2.py`).
 - `.github/workflows/iris_ci.yml` — Linux EDA CI running SymbiYosys unbounded `prove` + 2 negative fault-injection tests, full `pytest` (`0` skipped), Yosys UP5K synth, and 5-seed UPduino v3.1 P&R + `icetime`.
 
 ## Bit-Exact Shared Data Contracts (v2.2)
@@ -82,6 +83,33 @@ The final `150 ms` (`[0.45, 0.60] s`, 15 frames) use **independent pre-tail/tail
 | Pin-wrapped UP5K resources (`seed 1`) | `1,631` `SB_LUT4` / `2,183` `ICESTORM_LC` / `7` `SB_RAM40_4K` / `25` `SB_IO` | `5,280` / `5,280` / `30` / `39` | PASS |
 
 *(See the latest green GitHub Actions run for exact Patch 5.1 formal runtimes and 5-seed P&R numbers.)*
+
+## Phase 2A — Real EV-IMO2v2 Low-Light Sensor Benchmark (CC BY-SA 4.0)
+
+Evaluates frozen **v1.0 (`v1.0-audit-clean`)** IRIS-NS (zero learned weights, zero EV-IMO2 tuning) on **5 real Prophesee Gen3 `640×480` low-light sequences** (`left_camera/imo_ll`, `6,459,883` projected `320×320` events, `1 kHz` MPU9250 IMU with empirically verified `R_cam_imu = diag(-1, -1, +1)`, and `60 Hz` Vicon depth/mask GT). Opt-in causal `3×3` DVS **BAF (`5 ms`)** and robust upper-quantile divergence pooling (**`q = 0.95`**) were calibrated **strictly on EV-IMO2 `train/` (`00, 02, 03`)** with zero peeking at held-out `eval/` (`01, 04`).
+
+### BAF (`5 ms`) + Quantile (`q = 0.95`) Ablation (`76.5%` events kept, `23.5%` noise stripped)
+
+| Split / Config | TTC MAE vs. Vicon GT | `div · TTC` Bias | Safe Wakeup Duty | IRIS Rec | IRIS Prec | IRIS F1 | IRIS Safe FPR | WFST Stalls |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `train/` Raw v1.0 (`top-6`) | `61.3%` | `2.75×` | `66.0%` | `67.2%` | `8.7%` | `15.4%` | `23.2%` | `0` |
+| `train/` + BAF (`5 ms`, `top-6`) | `44.1%` | `1.78×` | `43.2%` | `26.9%` | `9.4%` | `13.9%` | `8.5%` | `0` |
+| `train/` + BAF + `q = 0.95` | **`36.9%`** | **`1.43×`** | **`35.7%`** | `26.9%` | `9.4%` | `13.9%` | **`8.5%`** | **`0`** |
+| **Held-out `eval/` Raw v1.0 (`top-6`)** | `65.5%` | `3.35×` | `76.8%` | `100.0%` | `4.2%` | `8.1%` | `31.8%` | `0` |
+| **Held-out `eval/` + BAF (`5 ms`, `top-6`)** | `46.4%` | `1.72×` | `51.3%` | `50.0%` | `9.1%` | `15.4%` | `7.0%` | `0` |
+| **Held-out `eval/` + BAF + `q = 0.95`** | **`42.8%`** | **`1.63×`** | **`44.3%`** | `50.0%` | **`9.3%`** | **`15.7%`** | **`6.9%`** | **`0`** |
+
+### Held-Out EV-IMO2 `eval/` (`01 + 04`, `n = 577`: `8 HAZ / 569 SAFE`) vs. `train/`
+
+| Model | `eval/` Rec | `eval/` Prec | `eval/` F1 | `eval/` FPR | `train/` F1 / FPR | WFST Stalls |
+|---|---:|---:|---:|---:|---:|---:|
+| Zero-Shot Stateless 2L MLP (`310 B` INT8) | `50.0%` | `1.1%` | `2.1%` | `64.5%` | `3.1%` / `61.4%` | n/a |
+| Zero-Shot Compact Elman RNN (`402 B` INT8) | `0.0%` | `0.0%` | `0.0%` | `45.0%` | `5.4%` / `56.5%` | n/a |
+| EV-IMO2 FT Elman RNN (`402 B`, 5-seed BPTT) | `0.0 ± 0.0%` | `0.0 ± 0.0%` | `0.0 ± 0.0%` | `8.9 ± 5.0%` | `92.4 ± 0.9%` / `0.5%` | n/a |
+| IRIS-NS v1.0 Raw (`8 KB` VFT + `796 B` WFST) | **`100.0%`** | `4.2%` | `8.1%` | `31.8%` | `15.4%` / `23.2%` | **`0`** |
+| **IRIS-NS + BAF(`5 ms`) + `q = 0.95`** | `50.0%` | **`9.3%`** | **`15.7%`** | **`6.9%`** | `13.9%` / `8.5%` | **`0`** |
+
+*Honest note:* With only 3 training sequences (`67` positive windows), the class-balanced `402 B` Elman RNN strongly overfits `train/` (`92.4%` F1, `100.0%` recall) and collapses to `0.0%` recall / `0.0%` F1 on unseen `eval/`, while synthetic-trained zero-shot neural baselines fail with `45.0–64.5%` FPR. IRIS-NS + on-chip-style BAF & `q = 0.95` requires **zero EV-IMO2 weight updates**, **`0` MACs**, **`≤ 140 cyc` proven WCET**, and **`0` WFST stalls**, achieving the best held-out Precision (`9.3%`), F1 (`15.7%`), and lowest Safe FPR (`6.9%`). (See `sim/phase2a_evimo2.png`.)
 
 ## Phase 1C — Video-to-DVS Proxy & Real DSEC-Detection Status
 

@@ -16,6 +16,7 @@ from sim.evimo2_loader import (
     EVIMO2_SCALE,
     GT_LOOMING_HAZARD,
     align_imu_to_camera,
+    filter_baf,
     load_evimo2_sequence,
     project_events_center_crop,
     scale_intrinsics,
@@ -23,6 +24,7 @@ from sim.evimo2_loader import (
     write_synthetic_evimo2_sequence,
 )
 from sim.run_phase2a_evimo2 import extract_evimo2_stage1_observations
+from sim.tier1_divergence import aggregate_divergence_peak
 from sim.vft_encoder import VftConfig, VftEncoder
 from sim.wfst_parser import WfstParser
 
@@ -109,3 +111,72 @@ def test_evimo2_end_to_end_stage1_to_3_zero_stalls(tmp_path: Path) -> None:
         wfst.step_frame(syms, timestamp_ms=int(round(obs.t_s * 1000.0)), ttc_est_ms=obs.ttc_est_ms)
 
     assert wfst.syntax_stalls == 0
+
+
+def test_baf_strips_isolated_hot_pixels_preserves_edges() -> None:
+    """BAF must drop >= 90% of isolated noise/hot-pixel events and keep >= 80% of moving-edge events."""
+    rng = np.random.default_rng(42)
+
+    # Coherent moving vertical edge (x sweeps 100 -> 140 over 200 ms, y in [100, 140))
+    edge_x, edge_y, edge_t = [], [], []
+    for step in range(40):
+        t_cur = step * 5000  # 5 ms per column -> adjacent pixel every 5 ms
+        xs = np.full(40, 100 + step, dtype=np.uint16)
+        ys = np.arange(100, 140, dtype=np.uint16)
+        ts = np.full(40, t_cur, dtype=np.int64) + np.arange(40, dtype=np.int64) * 50
+        edge_x.append(xs)
+        edge_y.append(ys)
+        edge_t.append(ts)
+    ex = np.concatenate(edge_x)
+    ey = np.concatenate(edge_y)
+    et = np.concatenate(edge_t)
+    ep = np.ones(et.size, dtype=np.int8)
+
+    # Isolated hot pixels + sparse random salt-and-pepper noise (far away from moving edge)
+    hp_x = np.array([20] * 100 + [280] * 100, dtype=np.uint16)
+    hp_y = np.array([20] * 100 + [280] * 100, dtype=np.uint16)
+    hp_t = np.concatenate([np.arange(100) * 2000, np.arange(100) * 2000]).astype(np.int64)
+    rand_x = rng.integers(0, 320, size=200, dtype=np.uint16)
+    rand_y = rng.integers(0, 320, size=200, dtype=np.uint16)
+    # Place random spikes outside the moving edge bounding box [95..145, 95..145]
+    in_box = (rand_x >= 95) & (rand_x <= 145) & (rand_y >= 95) & (rand_y <= 145)
+    rand_x[in_box] = 250
+    rand_t = rng.integers(0, 200_000, size=200, dtype=np.int64)
+
+    nx = np.concatenate([hp_x, rand_x])
+    ny = np.concatenate([hp_y, rand_y])
+    nt = np.concatenate([hp_t, rand_t])
+    np_ = np.full(nt.size, -1, dtype=np.int8)  # tag noise with polarity -1 for exact accounting
+
+    all_x = np.concatenate([ex, nx])
+    all_y = np.concatenate([ey, ny])
+    all_t = np.concatenate([et, nt])
+    all_p = np.concatenate([ep, np_])
+    ord_i = np.argsort(all_t, kind="mergesort")
+    all_x, all_y, all_t, all_p = all_x[ord_i], all_y[ord_i], all_t[ord_i], all_p[ord_i]
+
+    _, _, _, p_kept, _ = filter_baf(all_x, all_y, all_t, all_p, dt_baf_us=6000)
+    edge_kept_frac = float(np.sum(p_kept == 1)) / float(et.size)
+    noise_drop_frac = 1.0 - float(np.sum(p_kept == -1)) / float(nt.size)
+
+    assert edge_kept_frac >= 0.80, f"Expected >= 80% edge preservation, got {edge_kept_frac:.2%}"
+    assert noise_drop_frac >= 0.90, f"Expected >= 90% noise rejection, got {noise_drop_frac:.2%}"
+
+
+def test_quantile_divergence_reduces_outlier_bias() -> None:
+    """Opt-in quantile/median pooling must resist single-cell outlier spikes vs. top-k mean."""
+    base = np.full(40, 0.85, dtype=np.float64)
+    outliers = np.array([4.8, 4.6, 4.5, 4.9], dtype=np.float64)
+    vals = np.concatenate([base, outliers])
+
+    topk = aggregate_divergence_peak(vals, mode="topk_mean", k_pool=6)
+    med = aggregate_divergence_peak(vals, mode="median")
+    q75 = aggregate_divergence_peak(vals, mode="quantile", quantile=0.75)
+    trim = aggregate_divergence_peak(vals, mode="trimmed_mean")
+
+    assert topk > 3.0  # severely inflated by the 4 outlier cells
+    assert abs(med - 0.85) < 0.05
+    assert abs(q75 - 0.85) < 0.05
+    assert abs(trim - 0.85) < 0.05
+    assert q75 < 0.35 * topk
+

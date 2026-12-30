@@ -133,6 +133,7 @@ class Evimo2Sequence:
     gt_valid_t_max_s: float
     unique_mask_ids: tuple[int, ...] = ()
     imo_mask_ids: tuple[int, ...] = ()
+    baf_events_removed: int = 0
 
 
 def scale_intrinsics(
@@ -419,6 +420,80 @@ def sample_window_gt_labels(
     return ttc_w, dz_w, labels, valid_w
 
 
+def filter_baf(
+    x: np.ndarray,
+    y: np.ndarray,
+    t_us: np.ndarray,
+    p: np.ndarray,
+    dt_baf_us: int = 5000,
+    sensor_w: int = IRIS_SENSOR_W,
+    sensor_h: int = IRIS_SENSOR_H,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Causal vectorized DVS Background Activity Filter (3x3 spatial-temporal correlation).
+
+    Matches Prophesee GenX320 on-chip BAF/STC semantics: keeps an incoming event
+    ``(x, y, t_us, p)`` ONLY if at least one *different* neighbor pixel inside
+    its ``3x3`` neighborhood fired within ``[t_us - dt_baf_us, t_us]``.
+    Self-events (``dx = dy = 0``) are excluded so isolated repeating hot pixels
+    are rejected automatically.
+
+    Uses exact ``int64`` packed ``(pixel_id << 36) | t_us`` binary search across
+    the 8 neighbor offsets — microsecond-exact and fully vectorized in NumPy.
+    Returns ``(x_kept, y_kept, t_kept, p_kept, n_removed)``.
+    """
+    n = int(t_us.size)
+    if n == 0 or dt_baf_us <= 0:
+        return x, y, t_us, p, 0
+
+    t_shift = 36
+    t_mask = (1 << t_shift) - 1
+    xi = x.astype(np.int64)
+    yi = y.astype(np.int64)
+    ti = np.asarray(t_us, dtype=np.int64)
+    t_base = int(ti.min())
+    t_rel = ti - t_base
+    if int(t_rel.max()) > t_mask:
+        raise ValueError("Timestamp span exceeds 36-bit BAF packing limit")
+
+    pix = yi * sensor_w + xi
+    keys = (pix << t_shift) | t_rel
+    sorted_keys = np.sort(keys)
+
+    keep = np.zeros(n, dtype=bool)
+    for dy in (-1, 0, 1):
+        ny = yi + dy
+        valid_y = (ny >= 0) & (ny < sensor_h)
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            rem = ~keep
+            if not np.any(rem):
+                break
+            nx = xi[rem] + dx
+            ok_b = valid_y[rem] & (nx >= 0) & (nx < sensor_w)
+            if not np.any(ok_b):
+                continue
+            rem_idx = np.flatnonzero(rem)[ok_b]
+            nb_pix = ny[rem_idx] * sensor_w + nx[ok_b]
+            t_cur = t_rel[rem_idx]
+            q = (nb_pix << t_shift) | t_cur
+            pos = np.searchsorted(sorted_keys, q, side="right") - 1
+            valid_p = pos >= 0
+            if not np.any(valid_p):
+                continue
+            pos_v = pos[valid_p]
+            idx_v = rem_idx[valid_p]
+            k_found = sorted_keys[pos_v]
+            same_pix = (k_found >> t_shift) == nb_pix[valid_p]
+            dt_ok = (t_cur[valid_p] - (k_found & t_mask)) <= dt_baf_us
+            hit = same_pix & dt_ok
+            if np.any(hit):
+                keep[idx_v[hit]] = True
+
+    n_removed = n - int(np.sum(keep))
+    return x[keep], y[keep], t_us[keep], p[keep], n_removed
+
+
 def load_evimo2_sequence(
     seq_dir: str | Path,
     R_cam_imu: np.ndarray | None = None,
@@ -428,6 +503,8 @@ def load_evimo2_sequence(
     hot_pixel_rate_hz: float = 250.0,
     max_duration_s: float | None = None,
     keep_gt_samples: int = 0,
+    apply_baf: bool = False,
+    dt_baf_us: int = 5000,
 ) -> Evimo2Sequence:
     """Load and project one real (or schema-matching synthetic) EV-IMO2v2 sequence."""
     sdir = Path(seq_dir)
@@ -469,6 +546,13 @@ def load_evimo2_sequence(
     xp, yp, tp_us, pp, n_hot = filter_hot_pixels(
         xp, yp, tp_us, pp, duration_s=max(duration_s, 1e-3), max_rate_hz=hot_pixel_rate_hz
     )
+
+    # Optional causal DVS Background Activity Filter (opt-in; default False preserves Step 1)
+    n_baf_removed = 0
+    if apply_baf:
+        xp, yp, tp_us, pp, n_baf_removed = filter_baf(
+            xp, yp, tp_us, pp, dt_baf_us=dt_baf_us
+        )
 
     # Synchronized 1 kHz IMU gyro -> camera frame
     R_use = DEFAULT_R_CAM_IMU if R_cam_imu is None else np.asarray(R_cam_imu, dtype=np.float64)
@@ -576,6 +660,7 @@ def load_evimo2_sequence(
         gt_valid_t_max_s=gt_max,
         unique_mask_ids=tuple(unique_ids),
         imo_mask_ids=imo_ids,
+        baf_events_removed=n_baf_removed,
     )
 
 

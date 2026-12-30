@@ -69,6 +69,7 @@ from sim.tier1_divergence import (
     _compute_radial_divergence,
     _estimate_local_flow_from_sae,
     _median_grid_3x3,
+    aggregate_divergence_peak,
 )
 from sim.vft_encoder import VftConfig, VftEncoder
 from sim.wfst_parser import WfstParser
@@ -148,6 +149,8 @@ def _extract_evimo2_stage1_internal(
     tau_sae_s: float = 0.010,
     tau_div: float = 0.65,
     max_events_per_win: int = 1200,
+    div_agg_mode: str = "topk_mean",
+    div_quantile: float = 0.95,
 ) -> tuple[
     list[Stage1GridObs],
     np.ndarray,
@@ -341,11 +344,16 @@ def _extract_evimo2_stage1_internal(
 
         def _peak_and_ttc(div_e: np.ndarray) -> tuple[float, int]:
             pos_div = div_e[active_mask & (div_e > 0.0)]
-            if pos_div.size >= 4:
-                k_top = min(6, pos_div.size)
-                pk = float(np.mean(np.partition(pos_div, -k_top)[-k_top:]))
+            if div_agg_mode == "topk_mean":
+                if pos_div.size >= 4:
+                    k_top = min(6, pos_div.size)
+                    pk = float(np.mean(np.partition(pos_div, -k_top)[-k_top:]))
+                else:
+                    pk = float(np.max(pos_div)) if pos_div.size > 0 else 0.0
             else:
-                pk = float(np.max(pos_div)) if pos_div.size > 0 else 0.0
+                pk = aggregate_divergence_peak(
+                    pos_div, mode=div_agg_mode, k_pool=6, quantile=div_quantile
+                )
             if t_now >= 0.030 and pk >= tau_div:
                 return pk, int(np.clip(round(1000.0 / max(pk, 1e-6)), IRIS_TTC_MIN_MS, IRIS_TTC_MAX_MS))
             return pk, IRIS_TTC_NONE
@@ -393,6 +401,8 @@ def extract_evimo2_stage1_observations(
     tau_div: float = 0.65,
     use_imu_comp: bool = True,
     max_events_per_win: int = 1200,
+    div_agg_mode: str = "topk_mean",
+    div_quantile: float = 0.95,
 ) -> tuple[list[Stage1GridObs], np.ndarray, np.ndarray]:
     """Run blind v1.0 Stage 1 on an EV-IMO2 sequence with scaled camera intrinsics."""
     obs_on, pk_on, obs_off, pk_off, gyro_deg = _extract_evimo2_stage1_internal(
@@ -401,6 +411,8 @@ def extract_evimo2_stage1_observations(
         tau_sae_s=tau_sae_s,
         tau_div=tau_div,
         max_events_per_win=max_events_per_win,
+        div_agg_mode=div_agg_mode,
+        div_quantile=div_quantile,
     )
     if use_imu_comp:
         return obs_on, pk_on, gyro_deg
@@ -472,15 +484,132 @@ def train_frozen_v1_baselines() -> tuple[CompactMlpBaseline, CompactElmanRnnBase
     return mlp, rnn
 
 
+def fit_evimo2_weighted_rnn(
+    train_items: list[tuple[list[Stage1GridObs], np.ndarray, np.ndarray]],
+    seed: int = 2028,
+    epochs: int = 220,
+    lr: float = 0.015,
+    l2_reg: float = 5e-3,
+    hidden_dim: int = 12,
+) -> CompactElmanRnnBaseline:
+    """Fine-tune the 402 B INT8 Elman RNN strictly on EV-IMO2 ``train/`` sequences.
+
+    Uses class-balanced per-window BCE loss over valid Vicon GT windows so the
+    low (~3%) hazard prevalence does not collapse predictions to all-zeros.
+    Uses canonicalized QR orthogonal initialization (identical across OSes).
+    """
+    rnn = CompactElmanRnnBaseline(hidden_dim=hidden_dim, lr=lr, l2_reg=l2_reg, epochs=epochs, seed=seed)
+    seqs_raw = [np.vstack([extract_snn_features(o) for o in obs_s]) for obs_s, _, _ in train_items]
+    F_all = np.vstack(seqs_raw)
+    rnn.feat_mean = F_all.mean(axis=0)
+    rnn.feat_std = np.maximum(F_all.std(axis=0), 1e-6)
+    seqs_n = [(r - rnn.feat_mean) / rnn.feat_std for r in seqs_raw]
+
+    # Class-balanced weights strictly from EV-IMO2 train/ GT counts
+    y_all = np.concatenate([y[m] for _, y, m in train_items])
+    n_pos = max(1.0, float(np.sum(y_all)))
+    n_neg = max(1.0, float(np.sum(~y_all)))
+    n_tot = n_pos + n_neg
+    w_pos = 0.5 * n_tot / n_pos
+    w_neg = 0.5 * n_tot / n_neg
+
+    rng = np.random.default_rng(seed)
+    in_dim = seqs_n[0].shape[1]
+    h = hidden_dim
+    rnn.w_xh = rng.normal(0.0, 1.0 / np.sqrt(in_dim), size=(in_dim, h))
+    q, r = np.linalg.qr(rng.normal(0.0, 1.0, size=(h, h)))
+    q = q * np.where(np.diag(r) >= 0.0, 1.0, -1.0)
+    rnn.w_hh = 0.85 * q
+    rnn.b_h = np.zeros(h, dtype=np.float64)
+    rnn.w_hy = rng.normal(0.0, 1.0 / np.sqrt(h), size=(h, 1))
+    rnn.b_y = np.zeros(1, dtype=np.float64)
+
+    params = [rnn.w_xh, rnn.w_hh, rnn.b_h, rnn.w_hy, rnn.b_y]
+    m_adam = [np.zeros_like(p) for p in params]
+    v_adam = [np.zeros_like(p) for p in params]
+    b1_a, b2_a, eps = 0.9, 0.999, 1e-8
+    inv_n = 1.0 / n_tot
+
+    for epoch in range(1, epochs + 1):
+        dw_xh = np.zeros_like(rnn.w_xh)
+        dw_hh = np.zeros_like(rnn.w_hh)
+        db_h = np.zeros_like(rnn.b_h)
+        dw_hy = np.zeros_like(rnn.w_hy)
+        db_y = np.zeros_like(rnn.b_y)
+
+        for X_s, (_, y_bool, v_mask) in zip(seqs_n, train_items):
+            T = X_s.shape[0]
+            hs = np.zeros((T + 1, h), dtype=np.float64)
+            for t in range(T):
+                hs[t + 1] = np.tanh(X_s[t] @ rnn.w_xh + hs[t] @ rnn.w_hh + rnn.b_h)
+            z = np.clip((hs[1:] @ rnn.w_hy + rnn.b_y)[:, 0], -20.0, 20.0)
+            p = 1.0 / (1.0 + np.exp(-z))
+            y_f = y_bool.astype(np.float64)
+            sw = np.where(v_mask, np.where(y_bool, w_pos, w_neg), 0.0)
+            dz_all = (p - y_f) * sw * inv_n
+
+            dh_next = np.zeros(h, dtype=np.float64)
+            for t in range(T - 1, -1, -1):
+                dz = dz_all[t]
+                dw_hy += hs[t + 1 : t + 2].T * dz
+                db_y += dz
+                dh = dh_next + rnn.w_hy[:, 0] * dz
+                dtanh = dh * (1.0 - hs[t + 1] * hs[t + 1])
+                dw_xh += X_s[t : t + 1].T @ dtanh[None, :]
+                dw_hh += hs[t : t + 1].T @ dtanh[None, :]
+                db_h += dtanh
+                dh_next = dtanh @ rnn.w_hh.T
+
+        grads = [
+            dw_xh + l2_reg * rnn.w_xh,
+            dw_hh + l2_reg * rnn.w_hh,
+            db_h,
+            dw_hy + l2_reg * rnn.w_hy,
+            db_y,
+        ]
+        gnorm = float(np.sqrt(sum(float(np.sum(g * g)) for g in grads)))
+        if gnorm > 5.0:
+            grads = [g * (5.0 / gnorm) for g in grads]
+        for idx, (param, grad) in enumerate(zip(params, grads)):
+            m_adam[idx] = b1_a * m_adam[idx] + (1.0 - b1_a) * grad
+            v_adam[idx] = b2_a * v_adam[idx] + (1.0 - b2_a) * (grad * grad)
+            param -= lr * (m_adam[idx] / (1.0 - b1_a**epoch)) / (np.sqrt(v_adam[idx] / (1.0 - b2_a**epoch)) + eps)
+    return rnn
+
+
+def stream_rnn_probs(rnn: CompactElmanRnnBaseline, obs_seq: list[Stage1GridObs]) -> np.ndarray:
+    """Stream a frozen/trained Elman RNN over ``obs_seq`` and return per-window probabilities."""
+    X = (np.vstack([extract_snn_features(o) for o in obs_seq]) - rnn.feat_mean) / rnn.feat_std
+    h = np.zeros(rnn.hidden_dim, dtype=np.float64)
+    probs = np.zeros(X.shape[0], dtype=np.float64)
+    for t in range(X.shape[0]):
+        h = np.tanh(X[t] @ rnn.w_xh + h @ rnn.w_hh + rnn.b_h)
+        z = float(np.clip((h @ rnn.w_hy + rnn.b_y)[0], -20.0, 20.0))
+        probs[t] = 1.0 / (1.0 + np.exp(-z))
+    return probs
+
+
+def _div_ttc_ratio(div_peak: np.ndarray, ttc_gt_s: np.ndarray, dz_dt: np.ndarray, valid: np.ndarray) -> float | None:
+    mask = valid & (dz_dt <= -0.12) & np.isfinite(ttc_gt_s) & (ttc_gt_s >= 0.25) & (ttc_gt_s <= 2.50) & (div_peak > 0.05)
+    if not np.any(mask):
+        return None
+    return float(np.median(div_peak[mask] * ttc_gt_s[mask]))
+
+
 def evaluate_evimo2_sequence(
     seq: Evimo2Sequence,
     mlp: CompactMlpBaseline,
     rnn: CompactElmanRnnBaseline,
     tau_div: float = 0.65,
     capture_snapshot: bool = False,
-) -> Evimo2SeqResult:
+    div_agg_mode: str = "topk_mean",
+    div_quantile: float = 0.95,
+    return_obs: bool = False,
+) -> Evimo2SeqResult | tuple[Evimo2SeqResult, list[Stage1GridObs]]:
     """Run blind Stage 1 (IMU ON & OFF) + Stage 2/3 IRIS-NS + zero-shot baselines."""
-    obs_on, div_on, obs_off, div_off, gyro_deg = _extract_evimo2_stage1_internal(seq, tau_div=tau_div)
+    obs_on, div_on, obs_off, div_off, gyro_deg = _extract_evimo2_stage1_internal(
+        seq, tau_div=tau_div, div_agg_mode=div_agg_mode, div_quantile=div_quantile
+    )
 
     t_s = np.array([o.t_s for o in obs_on], dtype=np.float64)
     ttc_est_on = np.array([o.ttc_est_ms for o in obs_on], dtype=np.int32)
@@ -558,7 +687,7 @@ def evaluate_evimo2_sequence(
             snap_m = seq.gt.sample_masks[idx_s]
             snap_d_t = float(seq.gt.sample_t_s[idx_s])
 
-    return Evimo2SeqResult(
+    res = Evimo2SeqResult(
         name=seq.name,
         split=seq.split,
         duration_s=seq.duration_s,
@@ -605,33 +734,43 @@ def evaluate_evimo2_sequence(
         sample_mask=snap_m,
         sample_depth_t_s=snap_d_t,
     )
+    return (res, obs_on) if return_obs else res
 
 
-def save_evimo2_plot(results: list[Evimo2SeqResult], out_path: Path, tau_div: float = 0.65) -> None:
-    """Save 4-panel static Phase 2A real EV-IMO2v2 diagnostic figure."""
-    rot_res = max(results, key=lambda r: r.peak_gyro_deg_s)
-    app_res = max(results, key=lambda r: r.n_gt_haz)
+def save_evimo2_plot(
+    results_bafq: list[Evimo2SeqResult],
+    results_raw: list[Evimo2SeqResult],
+    out_path: Path,
+    tau_div: float = 0.65,
+    dt_baf_us: int = 5000,
+    div_quantile: float = 0.95,
+    baf_kept_pct: float = 77.0,
+) -> None:
+    """Save 4-panel static Phase 2A Step 2 diagnostic figure (Before vs. After BAF+Quantile)."""
+    rot_baf = max(results_bafq, key=lambda r: r.peak_gyro_deg_s)
+    rot_raw = next(r for r in results_raw if r.name == rot_baf.name)
+    app_baf = max(results_bafq, key=lambda r: r.n_gt_haz)
+    app_raw = next(r for r in results_raw if r.name == app_baf.name)
 
-    fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.6), dpi=140)
-    total_ev = sum(r.kept_events for r in results)
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.8), dpi=140)
+    total_ev = sum(r.kept_events for r in results_bafq)
     fig.suptitle(
-        f"Project IRIS-NS (Phase 2A) — Real EV-IMO2v2 Low-Light Benchmark (CC BY-SA 4.0)\n"
-        f"{len(results)} Prophesee Gen3 seqs  |  {total_ev:,} projected 320x320 events  |  0 WFST stalls",
+        f"Project IRIS-NS (Phase 2A Step 2) — Real EV-IMO2v2 Low-Light Benchmark (CC BY-SA 4.0)\n"
+        f"{len(results_bafq)} Prophesee Gen3 seqs  |  BAF({dt_baf_us/1000:.0f} ms) kept {baf_kept_pct:.1f}% ({total_ev:,} events)  |  0 WFST stalls",
         fontsize=10.2,
         fontweight="bold",
         y=0.985,
     )
 
-    # Panel (a): Real event polarity snapshot at peak rotation
+    # Panel (a): BAF-cleaned real event polarity snapshot
     ax = axes[0, 0]
-    if rot_res.sample_event_img is not None:
-        ax.imshow(rot_res.sample_event_img, interpolation="nearest")
+    if rot_baf.sample_event_img is not None:
+        ax.imshow(rot_baf.sample_event_img, interpolation="nearest")
     x0, x1, y0, y1 = DEFAULT_LANE_ROI
-    rect = plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor="#ffdd33", linewidth=1.4, linestyle="--")
-    ax.add_patch(rect)
+    ax.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor="#ffdd33", linewidth=1.4, linestyle="--"))
     ax.set_title(
-        f"(a) Real Gen3 Events (320x320 crop) — {rot_res.name}\n"
-        f"t={rot_res.sample_event_t_s:.2f}s | peak gyro={rot_res.peak_gyro_deg_s:.1f} deg/s | Red=ON, Blue=OFF",
+        f"(a) BAF({dt_baf_us/1000:.0f} ms)-Cleaned Gen3 Events — {rot_baf.name}\n"
+        f"t={rot_baf.sample_event_t_s:.2f}s | peak gyro={rot_baf.peak_gyro_deg_s:.1f} deg/s | Red=ON, Blue=OFF",
         fontsize=9.0,
     )
     ax.set_xlabel("x (px)")
@@ -639,65 +778,62 @@ def save_evimo2_plot(results: list[Evimo2SeqResult], out_path: Path, tau_div: fl
 
     # Panel (b): Matching Vicon depth + foreground mask contour
     ax = axes[0, 1]
-    if app_res.sample_depth_m is not None:
-        d_show = np.where((app_res.sample_depth_m > 0.05) & (app_res.sample_depth_m < 3.0), app_res.sample_depth_m, np.nan)
+    if app_baf.sample_depth_m is not None:
+        d_show = np.where((app_baf.sample_depth_m > 0.05) & (app_baf.sample_depth_m < 3.0), app_baf.sample_depth_m, np.nan)
         im = ax.imshow(d_show, cmap="viridis_r", vmin=0.35, vmax=1.25)
         plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04, label="Depth (m)")
-        if app_res.sample_mask is not None:
-            ax.contour((app_res.sample_mask > 0).astype(np.float32), levels=[0.5], colors=["#ff4444"], linewidths=0.8)
-    rect2 = plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor="#ffdd33", linewidth=1.4, linestyle="--")
-    ax.add_patch(rect2)
+        if app_baf.sample_mask is not None:
+            ax.contour((app_baf.sample_mask > 0).astype(np.float32), levels=[0.5], colors=["#ff4444"], linewidths=0.8)
+    ax.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor="#ffdd33", linewidth=1.4, linestyle="--"))
     ax.set_title(
-        f"(b) 60 Hz Vicon Depth & Mask Contour — {app_res.name}\n"
-        f"t={app_res.sample_depth_t_s:.2f}s | dashed=central lane ROI | GT haz windows={app_res.n_gt_haz}",
+        f"(b) 60 Hz Vicon Depth & Mask Contour — {app_baf.name}\n"
+        f"t={app_baf.sample_depth_t_s:.2f}s | dashed=central lane ROI | GT haz={app_baf.n_gt_haz} windows",
         fontsize=9.0,
     )
     ax.set_xlabel("x (px)")
     ax.set_ylabel("y (px)")
 
-    # Panel (c): IMU ON vs IMU OFF divergence on peak-rotation sequence
+    # Panel (c): Before vs. After BAF + Quantile peak divergence on peak-rotation sequence
     ax = axes[1, 0]
-    ax.plot(rot_res.t_s, rot_res.div_peak_off, color="#d62728", alpha=0.80, lw=1.2, label="Stage 1 IMU OFF")
-    ax.plot(rot_res.t_s, rot_res.div_peak_on, color="#1f77b4", alpha=0.92, lw=1.3, label="Stage 1 IMU ON (R_cam_imu)")
+    ax.plot(rot_raw.t_s, rot_raw.div_peak_on, color="#d62728", alpha=0.72, lw=1.1, label=f"Raw v1.0 top-6 (SafeWake={rot_raw.imu_on_safe_wakeup_duty*100:.1f}%)")
+    ax.plot(rot_baf.t_s, rot_baf.div_peak_on, color="#1f77b4", alpha=0.92, lw=1.3, label=f"BAF+q={div_quantile:.2f} (SafeWake={rot_baf.imu_on_safe_wakeup_duty*100:.1f}%)")
     ax.axhline(tau_div, color="#333333", ls="--", lw=1.0, label=f"tau_div={tau_div:.2f} s^-1")
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("Peak Half-Divergence (1/s)")
-    ax.set_ylim(0, max(1.8, float(max(rot_res.div_peak_off.max(), rot_res.div_peak_on.max())) * 1.25))
+    ax.set_ylim(0, max(1.8, float(max(rot_raw.div_peak_on.max(), rot_baf.div_peak_on.max())) * 1.15))
     ax.grid(True, alpha=0.25)
-    ax2 = ax.twinx()
-    ax2.plot(rot_res.t_s, rot_res.gyro_mag_deg_s, color="#7f7f7f", alpha=0.45, lw=0.9, ls=":", label="|w_cam| (deg/s)")
-    ax2.set_ylabel("Gyro |w| (deg/s)", color="#555555")
-    h1, l1 = ax.get_legend_handles_labels()
-    h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=7.5, frameon=True)
+    ax.legend(loc="upper right", fontsize=7.5, frameon=True)
     ax.set_title(
-        f"(c) Real IMU Derotation — {rot_res.name}\n"
-        f"BG div mean: OFF={rot_res.imu_off_bg_div_mean:.2f} vs ON={rot_res.imu_on_bg_div_mean:.2f} s^-1",
+        f"(c) Before vs. After BAF+Quantile — {rot_baf.name}\n"
+        f"BG div mean: {rot_raw.imu_on_bg_div_mean:.2f} -> {rot_baf.imu_on_bg_div_mean:.2f} s^-1",
         fontsize=9.0,
     )
 
-    # Panel (d): Estimated TTC vs Vicon TTC_GT + WFST token strip on approaching sequence
+    # Panel (d): Before vs. After TTC curve vs. Vicon TTC_GT + WFST token strip
     ax = axes[1, 1]
-    gt_m = app_res.gt_valid & np.isfinite(app_res.ttc_gt_s) & (app_res.ttc_gt_s <= 3.0)
-    est_m = app_res.ttc_est_ms_on != IRIS_TTC_NONE
+    gt_m = app_baf.gt_valid & np.isfinite(app_baf.ttc_gt_s) & (app_baf.ttc_gt_s <= 3.0)
+    raw_m = app_raw.ttc_est_ms_on != IRIS_TTC_NONE
+    baf_m = app_baf.ttc_est_ms_on != IRIS_TTC_NONE
     if np.any(gt_m):
-        ax.scatter(app_res.t_s[gt_m], app_res.ttc_gt_s[gt_m], s=10, color="#2ca02c", alpha=0.75, label="Vicon TTC_GT (s)")
-    if np.any(est_m):
-        ax.scatter(app_res.t_s[est_m], app_res.ttc_est_ms_on[est_m] / 1000.0, s=9, color="#1f77b4", alpha=0.75, label="Stage 1 TTC_est (IMU ON)")
-    # Bottom WFST token strip
+        ax.scatter(app_baf.t_s[gt_m], app_baf.ttc_gt_s[gt_m], s=14, color="#2ca02c", alpha=0.85, label="Vicon TTC_GT (s)", zorder=3)
+    if np.any(raw_m):
+        ax.scatter(app_raw.t_s[raw_m], app_raw.ttc_est_ms_on[raw_m] / 1000.0, s=7, color="#d62728", alpha=0.35, label="Raw v1.0 TTC_est")
+    if np.any(baf_m):
+        ax.scatter(app_baf.t_s[baf_m], app_baf.ttc_est_ms_on[baf_m] / 1000.0, s=10, color="#1f77b4", alpha=0.80, label=f"BAF+q={div_quantile:.2f} TTC_est")
     tok_colors = {0: "#e6e6e6", 1: "#d62728", 2: "#2ca02c", 3: "#1f77b4", 4: "#ff7f0e"}
-    for i in range(0, app_res.t_s.size, 2):
-        c = tok_colors.get(int(app_res.iris_codes[i]), "#e6e6e6")
-        ax.axvspan(app_res.t_s[i] - 0.005, app_res.t_s[i] + 0.015, ymin=0.0, ymax=0.08, color=c, lw=0)
+    for i in range(0, app_baf.t_s.size, 2):
+        c = tok_colors.get(int(app_baf.iris_codes[i]), "#e6e6e6")
+        ax.axvspan(app_baf.t_s[i] - 0.005, app_baf.t_s[i] + 0.015, ymin=0.0, ymax=0.08, color=c, lw=0)
     ax.set_xlabel("Time (s)")
     ax.set_ylabel("TTC (s)")
     ax.set_ylim(-0.25, 3.2)
     ax.grid(True, alpha=0.25)
     ax.legend(loc="upper right", fontsize=7.5)
-    mae_str = f"{app_res.ttc_mae_on_pct:.1f}%" if app_res.ttc_mae_on_pct is not None else "n/a"
+    m_r = f"{app_raw.ttc_mae_on_pct:.1f}%" if app_raw.ttc_mae_on_pct is not None else "n/a"
+    m_b = f"{app_baf.ttc_mae_on_pct:.1f}%" if app_baf.ttc_mae_on_pct is not None else "n/a"
     ax.set_title(
-        f"(d) Real TTC vs Vicon GT & WFST Strip — {app_res.name}\n"
-        f"TTC MAE={mae_str} | strip: Red=Haz, Grn=Bar, Blu=Door, Org=Cross",
+        f"(d) Real TTC vs Vicon GT — {app_baf.name}\n"
+        f"MAE: {m_r} (Raw) -> {m_b} (BAF+q) | Red=Haz, Grn=Bar, Blu=Door, Org=Cross",
         fontsize=9.0,
     )
 
@@ -707,11 +843,79 @@ def save_evimo2_plot(results: list[Evimo2SeqResult], out_path: Path, tau_div: fl
     plt.close(fig)
 
 
+def _pool_ablation_row(label: str, items: list[Evimo2SeqResult], tau_div: float) -> str:
+    y = np.concatenate([r.gt_is_hazard[r.gt_valid] for r in items])
+    p_iris = np.concatenate([r.iris_pred[r.gt_valid] for r in items])
+    div_cat = np.concatenate([r.div_peak_on[r.gt_valid] for r in items])
+    ttc_cat = np.concatenate([r.ttc_est_ms_on[r.gt_valid] for r in items])
+    gt_cat = np.concatenate([r.ttc_gt_s[r.gt_valid] for r in items])
+    dz_cat = np.concatenate([r.dz_dt_mps[r.gt_valid] for r in items])
+    safe_m = ~y
+    safe_wake = float(np.mean(div_cat[safe_m] >= tau_div) * 100.0) if np.any(safe_m) else 0.0
+    m = _binary_metrics(y, p_iris)
+    mae = _ttc_mae_pct(ttc_cat, gt_cat, dz_cat, np.ones_like(y, dtype=bool))
+    ratio = _div_ttc_ratio(div_cat, gt_cat, dz_cat, np.ones_like(y, dtype=bool))
+    mae_s = f"{mae:5.1f}%" if mae is not None else "   n/a"
+    rat_s = f"{ratio:.2f}x" if ratio is not None else "  n/a"
+    stalls = sum(r.wfst_stalls for r in items)
+    return (
+        f"  {label:20s} | TTC_MAE={mae_s} ({rat_s}) | SafeWake={safe_wake:5.1f}% | "
+        f"IRIS Rec={m['recall']*100:5.1f}% Prec={m['precision']*100:5.1f}% F1={m['f1']*100:5.1f}% FPR={m['fpr']*100:5.1f}% | stalls={stalls}"
+    )
+
+
+def _print_comparison_table(
+    title: str,
+    res_raw: list[Evimo2SeqResult],
+    res_bafq: list[Evimo2SeqResult],
+    ft_rnn_preds_per_seed: list[np.ndarray],
+    mlp_bytes: int,
+    rnn_bytes: int,
+) -> None:
+    y = np.concatenate([r.gt_is_hazard[r.gt_valid] for r in res_bafq])
+    p_mlp = np.concatenate([r.mlp_pred[r.gt_valid] for r in res_raw])
+    p_rnn_zs = np.concatenate([r.rnn_pred[r.gt_valid] for r in res_raw])
+    p_iris_raw = np.concatenate([r.iris_pred[r.gt_valid] for r in res_raw])
+    p_iris_baf = np.concatenate([r.iris_pred[r.gt_valid] for r in res_bafq])
+    st_raw = sum(r.wfst_stalls for r in res_raw)
+    st_baf = sum(r.wfst_stalls for r in res_bafq)
+
+    print(f"\n=== {title} (n={y.size} GT windows: {int(y.sum())} HAZ / {int((~y).sum())} SAFE) ===")
+    print(f"{'Model':46s} | {'Recall':>13s} | {'Prec':>13s} | {'F1':>13s} | {'FPR':>13s} | Stalls")
+    print("-" * 116)
+    for label, preds, st in (
+        (f"Zero-Shot Stateless 2L MLP ({mlp_bytes} B INT8)", p_mlp, "n/a"),
+        (f"Zero-Shot Compact Elman RNN ({rnn_bytes} B INT8)", p_rnn_zs, "n/a"),
+    ):
+        m = _binary_metrics(y, preds)
+        print(f"{label:46s} | {m['recall']*100:12.1f}% | {m['precision']*100:12.1f}% | {m['f1']*100:12.1f}% | {m['fpr']*100:12.1f}% | {st}")
+
+    # 5-seed fine-tuned RNN (mean +- std)
+    ms = [_binary_metrics(y, pr) for pr in ft_rnn_preds_per_seed]
+    rec_a = np.array([m["recall"] * 100.0 for m in ms])
+    pre_a = np.array([m["precision"] * 100.0 for m in ms])
+    f1_a = np.array([m["f1"] * 100.0 for m in ms])
+    fpr_a = np.array([m["fpr"] * 100.0 for m in ms])
+    print(
+        f"{f'EV-IMO2 FT Elman RNN ({rnn_bytes} B, 5-seed)':46s} | "
+        f"{rec_a.mean():5.1f}+-{rec_a.std():4.1f}% | {pre_a.mean():5.1f}+-{pre_a.std():4.1f}% | "
+        f"{f1_a.mean():5.1f}+-{f1_a.std():4.1f}% | {fpr_a.mean():5.1f}+-{fpr_a.std():4.1f}% | n/a"
+    )
+    for label, preds, st in (
+        ("IRIS-NS v1.0 Raw (8 KB VFT + 796 B WFST)", p_iris_raw, str(st_raw)),
+        ("IRIS-NS + BAF(5ms) + Quantile(0.95)", p_iris_baf, str(st_baf)),
+    ):
+        m = _binary_metrics(y, preds)
+        print(f"{label:46s} | {m['recall']*100:12.1f}% | {m['precision']*100:12.1f}% | {m['f1']*100:12.1f}% | {m['fpr']*100:12.1f}% | {st}")
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run frozen IRIS-NS v1.0 on real EV-IMO2v2 sequences.")
+    parser = argparse.ArgumentParser(description="Run frozen IRIS-NS v1.0 + Phase 2A Step 2 ablation on real EV-IMO2v2 sequences.")
     parser.add_argument("--evimo2-dir", type=Path, default=Path("data/evimo2/left_camera/imo_ll"))
     parser.add_argument("--out-plot", type=Path, default=Path("sim/phase2a_evimo2.png"))
     parser.add_argument("--tau-div", type=float, default=0.65)
+    parser.add_argument("--dt-baf-us", type=int, default=5000)
+    parser.add_argument("--div-quantile", type=float, default=0.95)
     args = parser.parse_args()
 
     seq_dirs = sorted(p for p in args.evimo2_dir.rglob("*") if p.is_dir() and (p / "dataset_info.npz").exists())
@@ -720,61 +924,113 @@ def main() -> int:
         return 1
 
     print("Training frozen v1.0 zero-shot baselines strictly on synthetic TRAIN_SEEDS...", flush=True)
-    mlp, rnn = train_frozen_v1_baselines()
-    print(f"  MLP: {mlp.num_params} params ({mlp.memory_bytes_int8} B INT8) | RNN: {rnn.num_params} params ({rnn.memory_bytes_int8} B INT8)", flush=True)
+    mlp_zs, rnn_zs = train_frozen_v1_baselines()
+    print(f"  MLP: {mlp_zs.num_params} params ({mlp_zs.memory_bytes_int8} B INT8) | RNN: {rnn_zs.num_params} params ({rnn_zs.memory_bytes_int8} B INT8)", flush=True)
 
-    results: list[Evimo2SeqResult] = []
+    res_raw: list[Evimo2SeqResult] = []
+    res_baf: list[Evimo2SeqResult] = []
+    res_bafq: list[Evimo2SeqResult] = []
+    obs_bafq_by_idx: list[list[Stage1GridObs]] = []
+    kept_pre_total = kept_post_total = 0
+
     for sdir in seq_dirs:
-        print(f"  Evaluating {sdir.parent.name}/{sdir.name}...", flush=True)
-        seq = load_evimo2_sequence(sdir, keep_gt_samples=5)
-        res = evaluate_evimo2_sequence(seq, mlp=mlp, rnn=rnn, tau_div=args.tau_div, capture_snapshot=True)
-        results.append(res)
+        tag = f"{sdir.parent.name}/{sdir.name}"
+        print(f"  [1/2 RAW]  {tag}...", flush=True)
+        seq_raw = load_evimo2_sequence(sdir, apply_baf=False, keep_gt_samples=0)
+        res_raw.append(evaluate_evimo2_sequence(seq_raw, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div, div_agg_mode="topk_mean"))
 
-    print("\n=== Stage 1 Real-Sensor IMU Derotation (EV-IMO2v2 imo_ll, 640x480 -> 320x320) ===")
-    print("Sequence | Dur(s) | KeptEv | PeakGyro | BG div OFF/ON (mean) | SafeWake OFF/ON | TTC MAE OFF/ON | Stalls")
-    print("---------+--------+--------+----------+----------------------+-----------------+----------------+-------")
-    for r in results:
-        moff = f"{r.ttc_mae_off_pct:5.1f}%" if r.ttc_mae_off_pct is not None else "   n/a"
-        mon = f"{r.ttc_mae_on_pct:5.1f}%" if r.ttc_mae_on_pct is not None else "   n/a"
-        print(
-            f"{r.split}/{r.name:24s} | {r.duration_s:5.2f} | {r.kept_events:7d} | {r.peak_gyro_deg_s:6.1f}d/s "
-            f"| {r.imu_off_bg_div_mean:5.2f} / {r.imu_on_bg_div_mean:5.2f} s^-1   "
-            f"| {r.imu_off_safe_wakeup_duty*100:5.1f}% / {r.imu_on_safe_wakeup_duty*100:5.1f}% "
-            f"| {moff} / {mon} | {r.wfst_stalls}"
+        print(f"  [2/2 BAF]  {tag} (dt_baf={args.dt_baf_us} us)...", flush=True)
+        seq_baf = load_evimo2_sequence(sdir, apply_baf=True, dt_baf_us=args.dt_baf_us, keep_gt_samples=5)
+        kept_pre_total += int(seq_baf.x.size + seq_baf.baf_events_removed)
+        kept_post_total += int(seq_baf.x.size)
+        pct_k = 100.0 * seq_baf.x.size / max(1, seq_baf.x.size + seq_baf.baf_events_removed)
+        print(f"             kept {seq_baf.x.size:,}/{seq_baf.x.size + seq_baf.baf_events_removed:,} ({pct_k:.1f}%, stripped {100.0 - pct_k:.1f}% noise)", flush=True)
+
+        res_baf.append(evaluate_evimo2_sequence(seq_baf, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div, div_agg_mode="topk_mean"))
+        r_bq, obs_bq = evaluate_evimo2_sequence(
+            seq_baf,
+            mlp=mlp_zs,
+            rnn=rnn_zs,
+            tau_div=args.tau_div,
+            capture_snapshot=True,
+            div_agg_mode="quantile",
+            div_quantile=args.div_quantile,
+            return_obs=True,
         )
+        res_bafq.append(r_bq)
+        obs_bafq_by_idx.append(obs_bq)
 
-    # Pooled window-level classification across all sequences
-    y_all = np.concatenate([r.gt_is_hazard[r.gt_valid] for r in results])
-    p_iris = np.concatenate([r.iris_pred[r.gt_valid] for r in results])
-    p_mlp = np.concatenate([r.mlp_pred[r.gt_valid] for r in results])
-    p_rnn = np.concatenate([r.rnn_pred[r.gt_valid] for r in results])
-    total_stalls = sum(r.wfst_stalls for r in results)
+    baf_kept_pct = 100.0 * kept_post_total / max(1, kept_pre_total)
 
-    print(f"\n=== Zero-Shot Model Comparison ({len(results)} real seqs, n={y_all.size} GT windows: {int(y_all.sum())} HAZ / {int((~y_all).sum())} SAFE) ===")
-    print("Model | Recall | Precision | F1 | FPR | WFST Stalls")
-    print("------+--------+-----------+----+-----+------------")
-    for label, preds, stalls in (
-        ("IRIS-NS v1.0 (8 KB VFT + 796 B WFST)", p_iris, str(total_stalls)),
-        (f"Compact Elman RNN ({rnn.memory_bytes_int8} B INT8)", p_rnn, "n/a"),
-        (f"Stateless 2L MLP ({mlp.memory_bytes_int8} B INT8)", p_mlp, "n/a"),
-    ):
-        m = _binary_metrics(y_all, preds)
-        print(
-            f"{label:38s} | {m['recall']*100:5.1f}% | {m['precision']*100:6.1f}%   "
-            f"| {m['f1']*100:5.1f}% | {m['fpr']*100:5.1f}% | {stalls}"
+    # Split strictly into train/ and held-out eval/
+    train_idx = [i for i, r in enumerate(res_bafq) if r.split == "train"]
+    eval_idx = [i for i, r in enumerate(res_bafq) if r.split == "eval"]
+
+    print(f"\n=== BAF({args.dt_baf_us/1000:.0f} ms) + Quantile(q={args.div_quantile:.2f}) Ablation (overall kept {baf_kept_pct:.1f}%) ===")
+    for s_name, idxs in (("EV-IMO2 train/ (00, 02, 03)", train_idx), ("EV-IMO2 HELD-OUT eval/ (01, 04)", eval_idx)):
+        if not idxs:
+            continue
+        print(f"[{s_name}]")
+        print(_pool_ablation_row("Raw v1.0 (top-6)", [res_raw[i] for i in idxs], args.tau_div))
+        print(_pool_ablation_row("+ BAF only (top-6)", [res_baf[i] for i in idxs], args.tau_div))
+        print(_pool_ablation_row(f"+ BAF + q={args.div_quantile:.2f}", [res_bafq[i] for i in idxs], args.tau_div))
+
+    # Fine-tune 402 B Elman RNN strictly on EV-IMO2 train/ (5 canonicalized-QR seeds)
+    ft_seeds = (2028, 2029, 2030, 2031, 2032)
+    train_items = [
+        (obs_bafq_by_idx[i], res_bafq[i].gt_is_hazard, res_bafq[i].gt_valid)
+        for i in train_idx
+    ]
+    ft_preds_train: list[np.ndarray] = []
+    ft_preds_eval: list[np.ndarray] = []
+    ft_preds_all: list[np.ndarray] = []
+    if train_items:
+        print(f"\nFine-tuning 402 B Elman RNN strictly on EV-IMO2 train/ across 5 seeds {ft_seeds}...", flush=True)
+        for sd in ft_seeds:
+            ft_rnn = fit_evimo2_weighted_rnn(train_items, seed=sd)
+            pr_all = [stream_rnn_probs(ft_rnn, obs_bafq_by_idx[i]) >= 0.50 for i in range(len(res_bafq))]
+            ft_preds_train.append(np.concatenate([pr_all[i][res_bafq[i].gt_valid] for i in train_idx]))
+            if eval_idx:
+                ft_preds_eval.append(np.concatenate([pr_all[i][res_bafq[i].gt_valid] for i in eval_idx]))
+            ft_preds_all.append(np.concatenate([pr_all[i][res_bafq[i].gt_valid] for i in range(len(res_bafq))]))
+
+    if eval_idx:
+        _print_comparison_table(
+            "HELD-OUT EV-IMO2 eval/ (01_000001 + 04_000000)",
+            [res_raw[i] for i in eval_idx],
+            [res_bafq[i] for i in eval_idx],
+            ft_preds_eval,
+            mlp_zs.memory_bytes_int8,
+            rnn_zs.memory_bytes_int8,
         )
-
-    print("\n=== Per-Sequence Breakdown (GT HAZ/SAFE | IRIS F1/FPR | RNN F1/FPR | MLP F1/FPR) ===")
-    for r in results:
-        print(
-            f"  {r.split}/{r.name:24s} ({r.n_gt_haz:3d}H/{r.n_gt_safe:3d}S) | "
-            f"IRIS {r.metrics_iris['f1']*100:4.1f}%/{r.metrics_iris['fpr']*100:4.1f}% | "
-            f"RNN {r.metrics_rnn['f1']*100:4.1f}%/{r.metrics_rnn['fpr']*100:4.1f}% | "
-            f"MLP {r.metrics_mlp['f1']*100:4.1f}%/{r.metrics_mlp['fpr']*100:4.1f}% | "
-            f"IMOs={list(r.imo_mask_ids)}"
+    if train_idx:
+        _print_comparison_table(
+            "EV-IMO2 train/ (00, 02, 03 — in-sample for FT RNN)",
+            [res_raw[i] for i in train_idx],
+            [res_bafq[i] for i in train_idx],
+            ft_preds_train,
+            mlp_zs.memory_bytes_int8,
+            rnn_zs.memory_bytes_int8,
         )
+    _print_comparison_table(
+        "ALL 5 EV-IMO2 Sequences (reference only; FT RNN saw train/)",
+        res_raw,
+        res_bafq,
+        ft_preds_all,
+        mlp_zs.memory_bytes_int8,
+        rnn_zs.memory_bytes_int8,
+    )
 
-    save_evimo2_plot(results, args.out_plot, tau_div=args.tau_div)
+    total_stalls = sum(r.wfst_stalls for r in res_raw) + sum(r.wfst_stalls for r in res_baf) + sum(r.wfst_stalls for r in res_bafq)
+    save_evimo2_plot(
+        res_bafq,
+        res_raw,
+        args.out_plot,
+        tau_div=args.tau_div,
+        dt_baf_us=args.dt_baf_us,
+        div_quantile=args.div_quantile,
+        baf_kept_pct=baf_kept_pct,
+    )
     print(f"\nSaved diagnostic plot: {args.out_plot}")
     return 0 if total_stalls == 0 else 1
 

@@ -49,6 +49,44 @@ class Tier1Config:
     flow_pool_k: int = 12          # Top-k coherent hazard cells for divergence core mean
     flow_sub_windows: int = 2      # Split 10 ms stride into 2x5 ms causal SAE sub-windows
     focal_length_px: float = FOCAL_LENGTH_PX
+    # Opt-in robust divergence pooling (default "topk_mean" preserves v1.0 bit-exact behavior)
+    div_agg_mode: str = "topk_mean"  # {"topk_mean", "quantile", "median", "trimmed_mean"}
+    div_quantile: float = 0.75
+
+
+def aggregate_divergence_peak(
+    div_vals: np.ndarray,
+    mode: str = "topk_mean",
+    k_pool: int = 6,
+    quantile: float = 0.75,
+) -> float:
+    """Aggregate positive divergence cells into a scalar peak estimate (1/s).
+
+    Modes:
+      - ``"topk_mean"`` (v1.0 default): mean of top-``k_pool`` cells.
+      - ``"quantile"``: spatial quantile (robust to single-cell low-light outliers).
+      - ``"median"``: 50th percentile of positive active cells.
+      - ``"trimmed_mean"``: mean after discarding top 20% and bottom 20% outliers.
+    """
+    vals = np.asarray(div_vals, dtype=np.float64)
+    if vals.size == 0:
+        return 0.0
+    if mode == "topk_mean":
+        k_top = min(max(1, k_pool), vals.size)
+        return float(np.mean(np.partition(vals, -k_top)[-k_top:]))
+    if mode == "median":
+        return float(np.median(vals))
+    if mode == "quantile":
+        q = float(np.clip(quantile, 0.0, 1.0))
+        return float(np.quantile(vals, q))
+    if mode == "trimmed_mean":
+        if vals.size < 5:
+            return float(np.median(vals))
+        s = np.sort(vals)
+        trim = max(1, int(round(0.20 * s.size)))
+        core = s[trim : s.size - trim]
+        return float(np.mean(core)) if core.size > 0 else float(np.median(s))
+    raise ValueError(f"Unknown div_agg_mode: {mode!r}")
 
 
 @dataclass
@@ -428,11 +466,18 @@ def run_tier1_pipeline(
         raw_vals = div_raw_map[active_mask]
         comp_vals = div_comp_map[active_mask]
         if t_now >= 0.025 and raw_vals.size >= k_pool:
-            # Top-k cell mean captures the coherent core of any looming region
-            # without being diluted by the large background or spiked by 1 cell.
-            k_top = min(k_pool, raw_vals.size)
-            raw_inst = float(np.mean(np.partition(raw_vals, -k_top)[-k_top:]))
-            comp_inst = float(np.mean(np.partition(comp_vals, -k_top)[-k_top:]))
+            # Top-k cell mean (default v1.0) or opt-in robust quantile/median pooling
+            if cfg.div_agg_mode == "topk_mean":
+                k_top = min(k_pool, raw_vals.size)
+                raw_inst = float(np.mean(np.partition(raw_vals, -k_top)[-k_top:]))
+                comp_inst = float(np.mean(np.partition(comp_vals, -k_top)[-k_top:]))
+            else:
+                raw_inst = aggregate_divergence_peak(
+                    raw_vals, mode=cfg.div_agg_mode, k_pool=k_pool, quantile=cfg.div_quantile
+                )
+                comp_inst = aggregate_divergence_peak(
+                    comp_vals, mode=cfg.div_agg_mode, k_pool=k_pool, quantile=cfg.div_quantile
+                )
             raw_ema = (1.0 - cfg.smooth_alpha) * raw_ema + cfg.smooth_alpha * max(0.0, raw_inst)
             comp_ema = (1.0 - cfg.smooth_alpha) * comp_ema + cfg.smooth_alpha * max(0.0, comp_inst)
 
