@@ -16,7 +16,10 @@ from sim.evimo2_loader import (
     EVIMO2_SCALE,
     GT_LOOMING_HAZARD,
     align_imu_to_camera,
+    compute_causal_adaptive_baf_dt,
     filter_baf,
+    filter_baf_adaptive,
+    filter_refractory,
     load_evimo2_sequence,
     project_events_center_crop,
     scale_intrinsics,
@@ -179,4 +182,64 @@ def test_quantile_divergence_reduces_outlier_bias() -> None:
     assert abs(q75 - 0.85) < 0.05
     assert abs(trim - 0.85) < 0.05
     assert q75 < 0.35 * topk
+
+
+def test_refractory_filter_preserves_leading_edges() -> None:
+    """Per-pixel bursts within dt_ref_us are suppressed while leading-edge pixels are 100% kept."""
+    # Leading edge: 50 distinct pixels firing once each at t = 1000..1049 us
+    edge_x = np.arange(50, 100, dtype=np.uint16)
+    edge_y = np.full(50, 160, dtype=np.uint16)
+    edge_t = 1000 + np.arange(50, dtype=np.int64)
+    edge_p = np.ones(50, dtype=np.int8)
+
+    # Burst on one pixel (200, 100): fires at 0, 200, 400, 1600, 1900, 3200 us
+    # With dt_ref_us = 1500: keep ONLY 0, 1600, 3200 (drop 200, 400, 1900)
+    b_t = np.array([0, 200, 400, 1600, 1900, 3200], dtype=np.int64)
+    b_x = np.full(b_t.size, 200, dtype=np.uint16)
+    b_y = np.full(b_t.size, 100, dtype=np.uint16)
+    b_p = np.full(b_t.size, -1, dtype=np.int8)
+
+    all_x = np.concatenate([b_x, edge_x])
+    all_y = np.concatenate([b_y, edge_y])
+    all_t = np.concatenate([b_t, edge_t])
+    all_p = np.concatenate([b_p, edge_p])
+    ord_i = np.argsort(all_t, kind="mergesort")
+
+    xk, yk, tk, pk, n_rem = filter_refractory(
+        all_x[ord_i], all_y[ord_i], all_t[ord_i], all_p[ord_i], dt_ref_us=1500
+    )
+    assert n_rem == 3
+    assert int(np.sum(pk == 1)) == 50  # 100% of leading-edge pixels preserved
+    burst_kept_t = np.sort(tk[pk == -1])
+    assert np.array_equal(burst_kept_t, np.array([0, 1600, 3200], dtype=np.int64))
+    assert xk.size == 53 and yk.size == 53
+
+
+def test_rate_adaptive_baf_scales_with_event_rate() -> None:
+    """Causal dt_baf(t) must stay near dt_max_us in low-rate bins and tighten after high-rate bins."""
+    # Bin 0 (0..10 ms): sparse 500 events (50 kev/s)
+    # Bin 1 (10..20 ms): bright burst 25,000 events (2.5 Mev/s)
+    # Bin 2 (20..30 ms): sparse 500 events (50 kev/s)
+    t_b0 = np.linspace(0, 9999, 500, dtype=np.int64)
+    t_b1 = np.linspace(10_000, 19_999, 25_000, dtype=np.int64)
+    t_b2 = np.linspace(20_000, 29_999, 500, dtype=np.int64)
+    t_all = np.concatenate([t_b0, t_b1, t_b2])
+
+    _, dt_per_bin = compute_causal_adaptive_baf_dt(
+        t_all, bin_us=10_000, dt_min_us=300, dt_max_us=5000, p_target=0.08
+    )
+    assert dt_per_bin.size == 3
+    # Bin 0 has no past -> dt_max_us; Bin 1 sees ONLY sparse Bin 0 (NO future peek!) -> still 5000 us
+    assert int(dt_per_bin[0]) == 5000
+    assert int(dt_per_bin[1]) == 5000
+    # Bin 2 sees bright 2.5 Mev/s Bin 1 -> must tighten sharply (< 600 us)
+    assert 300 <= int(dt_per_bin[2]) <= 600
+
+    # End-to-end adaptive BAF API smoke check (preserves coherent edge, returns bin schedule)
+    rng = np.random.default_rng(5)
+    ex = rng.integers(0, 320, size=t_all.size, dtype=np.uint16)
+    ey = rng.integers(0, 320, size=t_all.size, dtype=np.uint16)
+    ep = np.ones(t_all.size, dtype=np.int8)
+    _, _, _, _, n_rem, dt_bins = filter_baf_adaptive(ex, ey, t_all, ep, bin_us=10_000, dt_min_us=300, dt_max_us=5000, p_target=0.08)
+    assert dt_bins.size == 3 and n_rem > 0
 

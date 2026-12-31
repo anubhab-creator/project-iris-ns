@@ -86,31 +86,35 @@ The final `150 ms` (`[0.45, 0.60] s`, 15 frames) use **independent pre-tail/tail
 
 ## Phase 2A — Real EV-IMO2v2 Benchmark (Low-Light & Standard-Light, CC BY-SA 4.0)
 
-Evaluates frozen **v1.0 (`v1.0-audit-clean`)** IRIS-NS (zero learned weights, zero EV-IMO2 tuning) on **13 real Prophesee Gen3 `640×480` sequences** (`79.1M` raw → `72.1M` BAF-kept projected `320×320` events, `1 kHz` MPU9250 IMU with empirically verified `R_cam_imu = diag(-1, -1, +1)`, and `60 Hz` Vicon depth/mask GT). Opt-in causal `3×3` DVS **BAF (`5 ms`)**, upper-quantile pooling (**`q = 0.95`**), and regularized fine-tuned MLP/RNN weights were calibrated **strictly on `imo_ll/train/`** (`00, 02, 03`; internal val early stopping on `train/03_000000`) with **zero peeking at any `eval/` sequence**.
+Evaluates frozen **v1.0 (`v1.0-audit-clean`)** IRIS-NS (zero learned weights, zero EV-IMO2 tuning) on **13 real Prophesee Gen3 `640×480` sequences** (`79.1M` raw → `20.0M` Step 3 kept projected `320×320` events, `1 kHz` MPU9250 IMU with empirically verified `R_cam_imu = diag(-1, -1, +1)`, and `60 Hz` Vicon depth/mask GT). All parameters (`Ref 1.5 ms`, Poisson `AdapBAF p_target = 0.08`, `dt_baf ∈ [0.3, 5.0] ms`, `q = 0.95`, and regularized FT MLP/RNN weights) are derived from first-principles physics / **`imo_ll/train/` only** (internal early-stop val = `train/03_000000`) with **zero peeking at any `eval/` sequence**.
 
 - **Dataset & License:** https://better-flow.github.io/evimo/download_evimo_2.html (**CC BY-SA 4.0**)
   - Archives: `npz_left_camera_imo_ll.tar.gz` (`195.0 MB`), `npz_left_camera_imo.tar.gz` (`1,819.4 MB`), `npz_extrinsics.zip` (`0.67 MB`).
   - `imo_ll/train/` (`3` seqs, `67H/2,039S`): `scene16_d_dyn_test_{00,02,03}_000000`.
   - `imo_ll/eval/` (`2` seqs, `8H/569S`): `scene16_d_dyn_test_{01_000001,04_000000}`.
   - `imo/eval/` (`8` seqs, `46H/2,736S`): `scene13_dyn_test_{00,05}_000000`, `scene14_dyn_test_{03,04,05}_000000`, `scene15_dyn_test_{01,02,05}_000000`.
-- **Simulation speed approximation:** `extract_evimo2_stage1_observations` caps fine-SAE trail regression per `10 ms` window at `max_events_per_win = 1200` via uniform `np.linspace` subsampling in Python (vs. event-by-event hardware streaming). On bright standard-light `imo` scenes (`1.5–2.5 Mev/s`), this subsampling thins event trails and compounds fixed-`5 ms` BAF saturation.
+- **Step 3 Full-SAE stamping:** `_estimate_full_sae_flow` stamps **100% of filtered events** in each `10 ms` window onto the `320×320` ON/OFF SAE before evaluating up to `1,200` `r = 4` trail queries (eliminating Step 2.1's pre-stamp `1,200`-event subsampling that broke bright-light trails).
 
-### BAF (`5 ms`) + Quantile (`q = 0.95`) Ablation (`91.1%` overall kept; `76.5%` on `imo_ll`, `92.1%` on `imo`)
+### 3-Stage Front-End Ablation (`Raw v1.0` → `Step 2.1 Fixed BAF` → `Step 3 Ref + AdapBAF + Full-SAE`)
 
-| Split / Config | TTC MAE vs. Vicon GT | `div · TTC` Bias | Safe Wakeup Duty | IRIS Rec | IRIS Prec | IRIS F1 | IRIS Safe FPR | Stalls |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `imo_ll/train/` Raw v1.0 (`top-6`) | `61.3%` | `2.75×` | `66.0%` | `67.2%` | `8.7%` | `15.4%` | `23.2%` | `0` |
-| `imo_ll/train/` + BAF + `q = 0.95` | **`36.9%`** | **`1.43×`** | **`35.7%`** | `26.9%` | `9.4%` | `13.9%` | **`8.5%`** | `0` |
-| `imo_ll/eval/` Raw v1.0 (`top-6`) | `65.5%` | `3.35×` | `76.8%` | `100.0%` | `4.2%` | `8.1%` | `31.8%` | `0` |
-| `imo_ll/eval/` + BAF + `q = 0.95` | **`42.8%`** | **`1.63×`** | **`44.3%`** | `50.0%` | **`9.3%`** | **`15.7%`** | **`6.9%`** | `0` |
-| `imo/eval/` Raw v1.0 (`top-6`) | `61.7%` | `3.87×` | `99.0%` | `8.7%` | `0.4%` | `0.8%` | `32.7%` | `0` |
-| `imo/eval/` + BAF + `q = 0.95` | `64.2%` | **`1.72×`** | `92.5%` | `2.2%` | `0.1%` | `0.3%` | `24.6%` | `0` |
-| **Pooled `eval/` Raw v1.0 (`top-6`)** | `62.8%` | `3.50×` | `95.2%` | `22.2%` | `1.1%` | `2.1%` | `32.6%` | `0` |
-| **Pooled `eval/` + BAF + `q = 0.95`** | **`59.0%`** | **`1.67×`** | **`84.2%`** | `9.3%` | `0.7%` | `1.3%` | **`21.5%`** | **`0`** |
+| Split / Stage | Kept Events | TTC MAE vs. Vicon GT | `div · TTC` Bias | Safe Wakeup Duty | IRIS Rec | IRIS Prec | IRIS F1 | IRIS Safe FPR | Stalls |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `imo_ll/train/` 1. Raw v1.0 (`top-6`) | `100.0%` | `61.3%` | `2.75×` | `66.0%` | `67.2%` | `8.7%` | `15.4%` | `23.2%` | `0` |
+| `imo_ll/train/` 2. Step 2.1 `BAF5+q` | `77.1%` | **`36.9%`** | `1.43×` | `35.7%` | `26.9%` | `9.4%` | `13.9%` | `8.5%` | `0` |
+| `imo_ll/train/` 3. Step 3 `Ref+Adap+FullSAE` | **`52.0%`** | `41.3%` | **`1.38×`** | **`30.7%`** | `16.4%` | `6.8%` | `9.6%` | **`7.4%`** | `0` |
+| `imo_ll/eval/` 1. Raw v1.0 (`top-6`) | `100.0%` | `65.5%` | `3.35×` | `76.8%` | `100.0%` | `4.2%` | `8.1%` | `31.8%` | `0` |
+| `imo_ll/eval/` 2. Step 2.1 `BAF5+q` | `74.6%` | **`42.8%`** | `1.63×` | `44.3%` | `50.0%` | **`9.3%`** | **`15.7%`** | `6.9%` | `0` |
+| `imo_ll/eval/` 3. Step 3 `Ref+Adap+FullSAE` | **`54.9%`** | `49.1%` | **`1.44×`** | **`39.2%`** | `25.0%` | `5.1%` | `8.5%` | **`6.5%`** | `0` |
+| `imo/eval/` 1. Raw v1.0 (`top-6`) | `100.0%` | **`61.7%`** | `3.87×` | `99.0%` | `8.7%` | `0.4%` | `0.8%` | `32.7%` | `0` |
+| `imo/eval/` 2. Step 2.1 `BAF5+q` | `92.4%` | `64.2%` | `1.72×` | `92.5%` | `2.2%` | `0.1%` | `0.3%` | **`24.6%`** | `0` |
+| `imo/eval/` 3. Step 3 `Ref+Adap+FullSAE` | **`22.8%`** | `72.5%` | **`1.41×`** | **`90.4%`** | `8.7%` | `0.5%` | `0.9%` | `31.8%` | `0` |
+| **Pooled `eval/`** 1. Raw v1.0 (`top-6`) | `100.0%` | `62.8%` | `3.50×` | `95.2%` | `22.2%` | `1.1%` | `2.1%` | `32.6%` | `0` |
+| **Pooled `eval/`** 2. Step 2.1 `BAF5+q` | `92.0%` | **`59.0%`** | `1.67×` | `84.2%` | `9.3%` | `0.7%` | `1.3%` | **`21.5%`** | `0` |
+| **Pooled `eval/`** 3. Step 3 `Ref+Adap+FullSAE` | **`23.4%`** | `66.3%` | **`1.42×`** | **`81.6%`** | `11.1%` | `0.7%` | `1.2%` | `27.5%` | **`0`** |
 
-### Symmetric Held-Out `eval/` Comparison (Identical Streams: Both `Raw` & `BAF 5 ms + q = 0.95`)
+### Symmetric Held-Out `eval/` Comparison (Step 3 `Ref 1.5 ms + AdapBAF + Full-SAE` Stream)
 
-Regularized fine-tuned baselines train strictly on `imo_ll/train/` (`00, 02` train; `03` internal val early stopping, L2 = `2e-2`, dropout = `0.20`, 5 seeds `2028..2032`; best epochs: MLP `[7,11,7,5,7]`, RNN `[10,5,8,10,8]`).
+Regularized fine-tuned baselines train strictly on `imo_ll/train/` (`00, 02` train; `03` internal val early stopping, L2 = `2e-2`, dropout = `0.20`, 5 seeds `2028..2032`; best epochs: MLP `[10,11,7,5,7]`, RNN `[9,5,9,9,9]`).
 
 #### Held-Out Low-Light `imo_ll/eval/` (`n = 577`: `8 HAZ / 569 SAFE`)
 
@@ -119,11 +123,24 @@ Regularized fine-tuned baselines train strictly on `imo_ll/train/` (`00, 02` tra
 | ZS 2L MLP (`310 B`) [`Raw`] | 4/8 | `50.0%` [21.5, 78.5] | `1.1%` | `2.1%` | 367/569 | `64.5%` [60.5, 68.3] | n/a |
 | ZS Elman RNN (`402 B`) [`Raw`] | 0/8 | `0.0%` [0.0, 32.4] | `0.0%` | `0.0%` | 256/569 | `45.0%` [41.0, 49.1] | n/a |
 | IRIS-NS v1.0 [`Raw`] | 8/8 | `100.0%` [67.6, 100.0] | `4.2%` | `8.1%` | 181/569 | `31.8%` [28.1, 35.7] | `0` |
-| ZS 2L MLP (`310 B`) [`BAF+q`] | 8/8 | `100.0%` [67.6, 100.0] | `1.5%` | `3.0%` | 512/569 | `90.0%` [87.2, 92.2] | n/a |
-| ZS Elman RNN (`402 B`) [`BAF+q`] | 8/8 | `100.0%` [67.6, 100.0] | `2.6%` | `5.0%` | 303/569 | `53.3%` [49.1, 57.3] | n/a |
-| Reg. FT 2L MLP (`310 B`, 5-seed) [`BAF+q`] | 8/8 | `95.0 ± 10.0%` | `3.5 ± 0.5%` | `6.7 ± 0.9%` | 214/569 | `37.5 ± 6.0%` | n/a |
-| Reg. FT Elman RNN (`402 B`, 5-seed) [`BAF+q`] | 8/8 | `100.0 ± 0.0%` | `3.9 ± 0.6%` | `7.5 ± 1.2%` | 204/569 | `35.9 ± 7.0%` | n/a |
-| **IRIS-NS (`8 KB + 796 B`) [`BAF+q`]** | 4/8 | `50.0%` [21.5, 78.5] | **`9.3%`** | **`15.7%`** | **39/569** | **`6.9%`** [5.1, 9.2] | **`0`** |
+| ZS 2L MLP (`310 B`) [`Step 3`] | 8/8 | `100.0%` [67.6, 100.0] | `1.5%` | `3.0%` | 521/569 | `91.6%` [89.0, 93.6] | n/a |
+| ZS Elman RNN (`402 B`) [`Step 3`] | 8/8 | `100.0%` [67.6, 100.0] | `2.5%` | `4.8%` | 316/569 | `55.5%` [51.4, 59.6] | n/a |
+| Reg. FT 2L MLP (`310 B`, 5-seed) [`Step 3`] | 7/8 | `92.5 ± 10.0%` | `3.6 ± 0.6%` | `7.0 ± 1.0%` | 202/569 | `35.5 ± 6.7%` | n/a |
+| Reg. FT Elman RNN (`402 B`, 5-seed) [`Step 3`] | 8/8 | `100.0 ± 0.0%` | `4.0 ± 0.3%` | `7.7 ± 0.6%` | 192/569 | `33.8 ± 3.1%` | n/a |
+| **IRIS-NS (`8 KB + 796 B`) [`Step 3`]** | 2/8 | `25.0%` [7.1, 59.1] | **`5.1%`** | **`8.5%`** | **37/569** | **`6.5%`** [4.8, 8.8] | **`0`** |
+
+#### Held-Out Standard-Light `imo/eval/` (`n = 2,782`: `46 HAZ / 2,736 SAFE`)
+
+| Model (Stream) | TP/P | Recall [95% CI] | Prec | F1 | FP/N | FPR [95% CI] | Stalls |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ZS 2L MLP (`310 B`) [`Raw`] | 0/46 | `0.0%` [0.0, 7.7] | `0.0%` | `0.0%` | 150/2,736 | `5.5%` [4.7, 6.4] | n/a |
+| ZS Elman RNN (`402 B`) [`Raw`] | 46/46 | `100.0%` [92.3, 100.0] | `2.9%` | `5.7%` | 1,532/2,736 | `56.0%` [54.1, 57.8] | n/a |
+| IRIS-NS v1.0 [`Raw`] | 4/46 | `8.7%` [3.4, 20.3] | `0.4%` | `0.8%` | 896/2,736 | `32.7%` [31.0, 34.5] | `0` |
+| ZS 2L MLP (`310 B`) [`Step 3`] | 0/46 | `0.0%` [0.0, 7.7] | `0.0%` | `0.0%` | 429/2,736 | `15.7%` [14.4, 17.1] | n/a |
+| ZS Elman RNN (`402 B`) [`Step 3`] | 44/46 | `95.7%` [85.5, 98.8] | `2.2%` | `4.4%` | 1,917/2,736 | `70.1%` [68.3, 71.8] | n/a |
+| Reg. FT 2L MLP (`310 B`, 5-seed) [`Step 3`] | 20/46 | `43.9 ± 28.2%` | `1.7 ± 1.0%` | `3.2 ± 1.8%` | 1,337/2,736 | `48.9 ± 25.4%` | n/a |
+| Reg. FT Elman RNN (`402 B`, 5-seed) [`Step 3`] | 27/46 | `58.3 ± 12.2%` | `1.3 ± 0.2%` | `2.5 ± 0.4%` | 2,055/2,736 | `75.1 ± 4.6%` | n/a |
+| **IRIS-NS (`8 KB + 796 B`) [`Step 3`]** | 4/46 | `8.7%` [3.4, 20.3] | `0.5%` | `0.9%` | 871/2,736 | `31.8%` [30.1, 33.6] | **`0`** |
 
 #### Held-Out Pooled `eval/` (`imo_ll` + `imo`, `n = 3,359`: `54 HAZ / 3,305 SAFE`)
 
@@ -132,13 +149,13 @@ Regularized fine-tuned baselines train strictly on `imo_ll/train/` (`00, 02` tra
 | ZS 2L MLP (`310 B`) [`Raw`] | 4/54 | `7.4%` [2.9, 17.6] | `0.8%` | `1.4%` | 517/3,305 | `15.6%` [14.4, 16.9] | n/a |
 | ZS Elman RNN (`402 B`) [`Raw`] | 46/54 | `85.2%` [73.4, 92.3] | `2.5%` | `4.9%` | 1,788/3,305 | `54.1%` [52.4, 55.8] | n/a |
 | IRIS-NS v1.0 [`Raw`] | 12/54 | `22.2%` [13.2, 34.9] | `1.1%` | `2.1%` | 1,077/3,305 | `32.6%` [31.0, 34.2] | `0` |
-| ZS 2L MLP (`310 B`) [`BAF+q`] | 8/54 | `14.8%` [7.7, 26.6] | `0.9%` | `1.8%` | 835/3,305 | `25.3%` [23.8, 26.8] | n/a |
-| ZS Elman RNN (`402 B`) [`BAF+q`] | 54/54 | `100.0%` [93.4, 100.0] | `2.6%` | `5.1%` | 2,010/3,305 | `60.8%` [59.1, 62.5] | n/a |
-| Reg. FT 2L MLP (`310 B`, 5-seed) [`BAF+q`] | 27/54 | `50.0 ± 31.8%` | `1.8 ± 0.9%` | `3.4 ± 1.6%` | 1,540/3,305 | `46.6 ± 21.6%` | n/a |
-| Reg. FT Elman RNN (`402 B`, 5-seed) [`BAF+q`] | 38/54 | `71.1 ± 18.2%` | `1.6 ± 0.3%` | `3.1 ± 0.6%` | 2,318/3,305 | `70.1 ± 6.6%` | n/a |
-| **IRIS-NS (`8 KB + 796 B`) [`BAF+q`]** | 5/54 | `9.3%` [4.0, 19.9] | `0.7%` | `1.3%` | 711/3,305 | `21.5%` [20.1, 22.9] | **`0`** |
+| ZS 2L MLP (`310 B`) [`Step 3`] | 8/54 | `14.8%` [7.7, 26.6] | `0.8%` | `1.6%` | 950/3,305 | `28.7%` [27.2, 30.3] | n/a |
+| ZS Elman RNN (`402 B`) [`Step 3`] | 52/54 | `96.3%` [87.5, 99.0] | `2.3%` | `4.4%` | 2,233/3,305 | `67.6%` [65.9, 69.1] | n/a |
+| Reg. FT 2L MLP (`310 B`, 5-seed) [`Step 3`] | 28/54 | `51.1 ± 24.1%` | `2.0 ± 1.0%` | `3.8 ± 1.8%` | 1,540/3,305 | `46.6 ± 21.5%` | n/a |
+| Reg. FT Elman RNN (`402 B`, 5-seed) [`Step 3`] | 35/54 | `64.4 ± 10.4%` | `1.5 ± 0.2%` | `3.0 ± 0.3%` | 2,247/3,305 | `68.0 ± 4.2%` | n/a |
+| **IRIS-NS (`8 KB + 796 B`) [`Step 3`]** | 6/54 | `11.1%` [5.2, 22.2] | `0.7%` | `1.2%` | 908/3,305 | `27.5%` [26.0, 29.0] | **`0`** |
 
-*Honest cross-lighting finding:* Regularization cured the `402 B` RNN's `0.0%` collapse on same-regime low-light `imo_ll/eval/` (`100.0%` recall, `7.5%` F1 vs. IRIS-NS `15.7%` F1 / `6.9%` FPR). However, on bright standard-light `imo/eval/` (`2,782` windows, `1.5–2.5 Mev/s`), **every model fails** (`F1 ≤ 5.7%`, `FPR` up to `77.3%`) because fixed `5 ms` BAF saturates (`92.5%` Safe wakeup) and `max_events_per_win = 1200` subsamples dense trails. Next step (Phase 2A Step 3): rate-adaptive BAF/refractory filtering, full event-rate trail flow (removing the `1200`-event cap), and cross-lighting real-data calibration. (See `sim/phase2a_evimo2.png`.)
+*Root-cause visual finding (`sim/phase2a_evimo2.png` panel a):* Poisson `Ref(1.5 ms) + AdapBAF` worked exactly as predicted (`92.4% → 22.8%` kept on bright `imo`, `div · TTC` bias monotonically lowered to **`1.38–1.44×`** across *every* split, and `imo/scene14_03` BG div dropped `2.10 → 1.34 → 1.15 s⁻¹`). Remaining `imo/eval/` false wakeups (`90.4%`) are **not** shot noise—the bright `imo` room background is covered by crisp high-contrast diagonal stripes spanning `>60%` of the FoV, triggering severe **aperture-problem normal-flow gradients** during camera translation. Next step (Phase 2A Step 4): structure-tensor conditioning / full-2D corner flow + bilateral FOE ego-translation subtraction to reject stripe aperture noise.
 
 ## Phase 1C — Video-to-DVS Proxy & Real DSEC-Detection Status
 

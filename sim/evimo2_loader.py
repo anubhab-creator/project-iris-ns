@@ -134,6 +134,7 @@ class Evimo2Sequence:
     unique_mask_ids: tuple[int, ...] = ()
     imo_mask_ids: tuple[int, ...] = ()
     baf_events_removed: int = 0
+    refractory_events_removed: int = 0
 
 
 def scale_intrinsics(
@@ -494,6 +495,196 @@ def filter_baf(
     return x[keep], y[keep], t_us[keep], p[keep], n_removed
 
 
+def filter_refractory(
+    x: np.ndarray,
+    y: np.ndarray,
+    t_us: np.ndarray,
+    p: np.ndarray,
+    dt_ref_us: int = 1500,
+    sensor_w: int = IRIS_SENSOR_W,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Strictly causal per-pixel refractory filter (matches GenX320 ERC/refractory).
+
+    Drops any event at ``(x, y)`` occurring within ``dt_ref_us`` microseconds of
+    the previous **kept** event at that exact pixel. Eliminates high-rate
+    microsecond bursts on bright textured edges while preserving 100% of crisp
+    leading-edge timestamps.
+
+    Runs in O(N log N) C sort + Python walk ONLY over contiguous burst runs.
+    Returns ``(x_kept, y_kept, t_kept, p_kept, n_removed)``.
+    """
+    n = int(t_us.size)
+    if n <= 1 or dt_ref_us <= 0:
+        return x, y, t_us, p, 0
+
+    t_shift = 36
+    t_mask = (1 << t_shift) - 1
+    ti = np.asarray(t_us, dtype=np.int64)
+    t_base = int(ti.min())
+    t_rel = ti - t_base
+    if int(t_rel.max()) > t_mask:
+        raise ValueError("Timestamp span exceeds 36-bit refractory packing limit")
+
+    pix = y.astype(np.int64) * sensor_w + x.astype(np.int64)
+    keys = (pix << t_shift) | t_rel
+    order = np.argsort(keys, kind="mergesort")
+    pix_s = pix[order]
+    t_s = t_rel[order]
+
+    # Identify pairs belonging to the same pixel firing faster than dt_ref_us
+    burst = (pix_s[1:] == pix_s[:-1]) & ((t_s[1:] - t_s[:-1]) < dt_ref_us)
+    keep_s = np.ones(n, dtype=bool)
+    if np.any(burst):
+        b_idx = np.flatnonzero(burst)
+        # Walk only contiguous burst runs (single-event intervals already kept)
+        i = 0
+        m = int(b_idx.size)
+        dt_r = int(dt_ref_us)
+        while i < m:
+            start = int(b_idx[i])
+            end = start + 1
+            while i + 1 < m and int(b_idx[i + 1]) == end:
+                i += 1
+                end += 1
+            # Greedily enforce causal dt >= dt_ref_us from t_s[start]
+            last_t = int(t_s[start])
+            for j in range(start + 1, end + 1):
+                tj = int(t_s[j])
+                if tj - last_t < dt_r:
+                    keep_s[j] = False
+                else:
+                    last_t = tj
+            i += 1
+
+    keep = np.zeros(n, dtype=bool)
+    keep[order] = keep_s
+    n_removed = n - int(np.sum(keep))
+    return x[keep], y[keep], t_us[keep], p[keep], n_removed
+
+
+def compute_causal_adaptive_baf_dt(
+    t_us: np.ndarray,
+    bin_us: int = 10_000,
+    dt_min_us: int = 300,
+    dt_max_us: int = 5000,
+    p_target: float = 0.08,
+    sensor_w: int = IRIS_SENSOR_W,
+    sensor_h: int = IRIS_SENSOR_H,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute strictly causal per-event ``dt_baf(t)`` from Poisson rate scaling.
+
+    For each ``bin_us`` window (default ``10 ms``), uses ONLY the **previous**
+    window's event rate ``R_past`` (events/s; zero future peeking). From the
+    3x3 neighborhood (8 neighbor pixels out of ``W * H``) Poisson collision
+    probability ``p = 1 - exp(-8 * (R_past / (W*H)) * dt)``:
+        ``dt_baf = clip(-ln(1 - p_target) * (W*H) / (8 * R_past), dt_min, dt_max)``
+    Returns ``(dt_per_event_us [N], dt_per_bin_us [B])``.
+    """
+    n = int(t_us.size)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    ti = np.asarray(t_us, dtype=np.int64)
+    t_base = int(ti.min())
+    t_rel = ti - t_base
+    bin_id = t_rel // int(bin_us)
+    n_bins = int(bin_id.max()) + 1
+    counts = np.bincount(bin_id, minlength=n_bins).astype(np.float64)
+
+    # Strictly causal: bin b sees only bin (b - 1)'s rate; bin 0 uses dt_max_us.
+    n_pix = float(sensor_w * sensor_h)
+    c_num = -np.log(max(1e-6, 1.0 - float(p_target))) * n_pix / 8.0
+    bin_s = float(bin_us) * 1e-6
+    dt_per_bin = np.full(n_bins, int(dt_max_us), dtype=np.int64)
+    if n_bins > 1:
+        r_past = np.maximum(counts[:-1] / bin_s, 1.0)
+        dt_raw = c_num / r_past * 1e6  # seconds -> microseconds
+        dt_per_bin[1:] = np.clip(np.round(dt_raw), dt_min_us, dt_max_us).astype(np.int64)
+    return dt_per_bin[bin_id], dt_per_bin
+
+
+def filter_baf_adaptive(
+    x: np.ndarray,
+    y: np.ndarray,
+    t_us: np.ndarray,
+    p: np.ndarray,
+    bin_us: int = 10_000,
+    dt_min_us: int = 300,
+    dt_max_us: int = 5000,
+    p_target: float = 0.08,
+    sensor_w: int = IRIS_SENSOR_W,
+    sensor_h: int = IRIS_SENSOR_H,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
+    """Strictly causal rate-adaptive 3x3 DVS BAF (Poisson neighborhood scaling).
+
+    Tightens ``dt_baf(t)`` automatically under bright high-rate scenes (e.g.
+    ``~0.4-0.7 ms`` at ``1.5-2.5 Mev/s``) while staying near ``dt_max_us``
+    (``5.0 ms``) in sparse low-light scenes (``~0.15-0.25 Mev/s``).
+    Uses ONLY past rolling event rates — zero future peeking.
+    Returns ``(x_kept, y_kept, t_kept, p_kept, n_removed, dt_per_bin_us)``.
+    """
+    n = int(t_us.size)
+    if n == 0:
+        return x, y, t_us, p, 0, np.zeros(0, dtype=np.int64)
+
+    dt_ev_us, dt_per_bin = compute_causal_adaptive_baf_dt(
+        t_us,
+        bin_us=bin_us,
+        dt_min_us=dt_min_us,
+        dt_max_us=dt_max_us,
+        p_target=p_target,
+        sensor_w=sensor_w,
+        sensor_h=sensor_h,
+    )
+
+    t_shift = 36
+    t_mask = (1 << t_shift) - 1
+    xi = x.astype(np.int64)
+    yi = y.astype(np.int64)
+    ti = np.asarray(t_us, dtype=np.int64)
+    t_base = int(ti.min())
+    t_rel = ti - t_base
+    if int(t_rel.max()) > t_mask:
+        raise ValueError("Timestamp span exceeds 36-bit BAF packing limit")
+
+    pix = yi * sensor_w + xi
+    keys = (pix << t_shift) | t_rel
+    sorted_keys = np.sort(keys)
+
+    keep = np.zeros(n, dtype=bool)
+    for dy in (-1, 0, 1):
+        ny = yi + dy
+        valid_y = (ny >= 0) & (ny < sensor_h)
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            rem = ~keep
+            if not np.any(rem):
+                break
+            nx = xi[rem] + dx
+            ok_b = valid_y[rem] & (nx >= 0) & (nx < sensor_w)
+            if not np.any(ok_b):
+                continue
+            rem_idx = np.flatnonzero(rem)[ok_b]
+            nb_pix = ny[rem_idx] * sensor_w + nx[ok_b]
+            t_cur = t_rel[rem_idx]
+            q = (nb_pix << t_shift) | t_cur
+            pos = np.searchsorted(sorted_keys, q, side="right") - 1
+            valid_p = pos >= 0
+            if not np.any(valid_p):
+                continue
+            pos_v = pos[valid_p]
+            idx_v = rem_idx[valid_p]
+            k_found = sorted_keys[pos_v]
+            same_pix = (k_found >> t_shift) == nb_pix[valid_p]
+            dt_ok = (t_cur[valid_p] - (k_found & t_mask)) <= dt_ev_us[idx_v]
+            hit = same_pix & dt_ok
+            if np.any(hit):
+                keep[idx_v[hit]] = True
+
+    n_removed = n - int(np.sum(keep))
+    return x[keep], y[keep], t_us[keep], p[keep], n_removed, dt_per_bin
+
+
 def load_evimo2_sequence(
     seq_dir: str | Path,
     R_cam_imu: np.ndarray | None = None,
@@ -505,6 +696,10 @@ def load_evimo2_sequence(
     keep_gt_samples: int = 0,
     apply_baf: bool = False,
     dt_baf_us: int = 5000,
+    apply_refractory: bool = False,
+    dt_ref_us: int = 1500,
+    apply_adaptive_baf: bool = False,
+    baf_p_target: float = 0.08,
 ) -> Evimo2Sequence:
     """Load and project one real (or schema-matching synthetic) EV-IMO2v2 sequence."""
     sdir = Path(seq_dir)
@@ -547,9 +742,20 @@ def load_evimo2_sequence(
         xp, yp, tp_us, pp, duration_s=max(duration_s, 1e-3), max_rate_hz=hot_pixel_rate_hz
     )
 
+    # Optional causal per-pixel refractory filter (opt-in; GenX320 hardware style)
+    n_ref_removed = 0
+    if apply_refractory:
+        xp, yp, tp_us, pp, n_ref_removed = filter_refractory(
+            xp, yp, tp_us, pp, dt_ref_us=dt_ref_us
+        )
+
     # Optional causal DVS Background Activity Filter (opt-in; default False preserves Step 1)
     n_baf_removed = 0
-    if apply_baf:
+    if apply_adaptive_baf:
+        xp, yp, tp_us, pp, n_baf_removed, _ = filter_baf_adaptive(
+            xp, yp, tp_us, pp, dt_max_us=dt_baf_us, p_target=baf_p_target
+        )
+    elif apply_baf:
         xp, yp, tp_us, pp, n_baf_removed = filter_baf(
             xp, yp, tp_us, pp, dt_baf_us=dt_baf_us
         )
@@ -661,6 +867,7 @@ def load_evimo2_sequence(
         unique_mask_ids=tuple(unique_ids),
         imo_mask_ids=imo_ids,
         baf_events_removed=n_baf_removed,
+        refractory_events_removed=n_ref_removed,
     )
 
 
