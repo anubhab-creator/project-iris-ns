@@ -2,6 +2,20 @@
 
 Event-Driven Neuromorphic Vision & Bounded Neuro-Symbolic Scene-Graph Parser.
 
+## Visual Demos
+
+Generated directly from the frozen pipeline (`v1.0-audit-clean` + Phase 2A Step 4 `4a8491e`) — zero mocked outputs, zero hardcoded verdicts:
+
+| Phase 1A-Temporal (`150 ms` Identical-Tail Occlusion) | Real Prophesee Gen3 EV-IMO2v2 (Raw v1.0 vs. Step 4 `4a8491e`) |
+|:---:|:---:|
+| ![Phase 1A-Temporal 150 ms occlusion race](assets/demos/demo_occlusion_race.gif) | ![EV-IMO2v2 Raw v1.0 vs Step 4](assets/demos/demo_evimo2_step4.gif) |
+| Unseen `LOOM_INTO_OCCLUSION_HAZARD` (`seed=800`, `60` frames, `0` stalls). `IRIS-NS` (`0` MACs, `≤ 140 cyc`) holds `HAZARD` across the `150 ms` identical-tail occlusion (`Cohen's d = +0.0019`) via `S_OCCL_HOLD` while the `310 B` Stateless MLP drops to `SAFE`. | Held-out `imo_ll/eval/scene16_d_dyn_test_04_000000` (`t = 0.99–1.73 s`, `75` frames, `69.8%` events kept, `0` stalls). Side-by-side Raw v1.0 (`top-6`) vs. Step 4 (`Ref 600 µs + AdapBAF p=0.20 + 2×2 ST r_eig ≥ 0.22 + Bilateral FOE`) with live Vicon GT TTC. |
+
+Regenerate locally (GIFs in `assets/demos/`, `1280×720` MP4s in git-ignored `data/demos/`; also renders `demo_phase1c_foe.gif` when `data/real_clips/` is present):
+```bash
+python sim/render_demo_clips.py --all
+```
+
 ## Repository Layout
 
 - `include/iris_ns_types.h` — C99/C11 packed structs (`wfst_edge_t`, `iris_scene_token_t`), 64-symbol terminal alphabet enum, and `_Static_assert` size/offset checks.
