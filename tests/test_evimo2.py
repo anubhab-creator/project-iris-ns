@@ -26,7 +26,7 @@ from sim.evimo2_loader import (
     sample_window_gt_labels,
     write_synthetic_evimo2_sequence,
 )
-from sim.run_phase2a_evimo2 import extract_evimo2_stage1_observations
+from sim.run_phase2a_evimo2 import _estimate_full_sae_flow, extract_evimo2_stage1_observations
 from sim.tier1_divergence import aggregate_divergence_peak
 from sim.vft_encoder import VftConfig, VftEncoder
 from sim.wfst_parser import WfstParser
@@ -242,4 +242,47 @@ def test_rate_adaptive_baf_scales_with_event_rate() -> None:
     ep = np.ones(t_all.size, dtype=np.int8)
     _, _, _, _, n_rem, dt_bins = filter_baf_adaptive(ex, ey, t_all, ep, bin_us=10_000, dt_min_us=300, dt_max_us=5000, p_target=0.08)
     assert dt_bins.size == 3 and n_rem > 0
+
+
+def test_structure_tensor_rejects_1d_stripe_keeps_2d_corner() -> None:
+    """2D structure tensor check must reject collinear 1D diagonal stripes and keep 2D corners."""
+    # 1) Pure moving 1D diagonal stripe (all pixels satisfy y == x, moving over 6 ms)
+    t_stripe = []
+    x_stripe = []
+    y_stripe = []
+    for k in range(-4, 5):
+        x_stripe.append(160 + k)
+        y_stripe.append(160 + k)
+        t_stripe.append(0.010 + (k + 4) * 0.0005)
+    xs_s = np.array(x_stripe, dtype=np.uint16)
+    ys_s = np.array(y_stripe, dtype=np.uint16)
+    ts_s = np.array(t_stripe, dtype=np.float64)
+    ps_s = np.ones(xs_s.size, dtype=np.int8)
+
+    sae_p = np.full((320, 320), -np.inf, dtype=np.float64)
+    sae_n = np.full((320, 320), -np.inf, dtype=np.float64)
+    gvx = [[[] for _ in range(16)] for _ in range(16)]
+    gvy = [[[] for _ in range(16)] for _ in range(16)]
+    _estimate_full_sae_flow(xs_s, ys_s, ts_s, ps_s, sae_p, sae_n, gvx, gvy, tau_sae_s=0.010, eig_ratio_min=0.22)
+    n_stripe_kept = sum(len(gvx[gy][gx]) for gy in range(16) for gx in range(16))
+    assert n_stripe_kept == 0, f"Expected 1D diagonal stripe rejected, got {n_stripe_kept} vectors"
+
+    # 2) Moving 2D L-junction / corner (both horizontal and vertical legs firing in r=4)
+    xc, yc, tc = [], [], []
+    for k in range(0, 5):
+        xc.append(160 + k); yc.append(160); tc.append(0.010 + k * 0.0008)
+    for k in range(1, 5):
+        xc.append(160); yc.append(160 + k); tc.append(0.010 + k * 0.0008)
+    xs_c = np.array(xc, dtype=np.uint16)
+    ys_c = np.array(yc, dtype=np.uint16)
+    ts_c = np.array(tc, dtype=np.float64)
+    ps_c = np.ones(xs_c.size, dtype=np.int8)
+
+    sae_p2 = np.full((320, 320), -np.inf, dtype=np.float64)
+    sae_n2 = np.full((320, 320), -np.inf, dtype=np.float64)
+    gvx2 = [[[] for _ in range(16)] for _ in range(16)]
+    gvy2 = [[[] for _ in range(16)] for _ in range(16)]
+    _estimate_full_sae_flow(xs_c, ys_c, ts_c, ps_c, sae_p2, sae_n2, gvx2, gvy2, tau_sae_s=0.010, eig_ratio_min=0.22)
+    n_corner_kept = sum(len(gvx2[gy][gx]) for gy in range(16) for gx in range(16))
+    assert n_corner_kept >= 1, "Expected 2D corner / L-junction to pass structure-tensor conditioning"
 
