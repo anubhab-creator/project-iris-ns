@@ -129,6 +129,7 @@ class Evimo2SeqResult:
     metrics_iris: dict[str, float]
     metrics_mlp: dict[str, float]
     metrics_rnn: dict[str, float]
+    regime: str = "imo_ll"
     # Sample snapshot for diagnostic plot
     sample_event_img: np.ndarray | None = None
     sample_event_t_s: float = 0.0
@@ -484,37 +485,82 @@ def train_frozen_v1_baselines() -> tuple[CompactMlpBaseline, CompactElmanRnnBase
     return mlp, rnn
 
 
+def wilson_ci_95(k: int, n: int, z: float = 1.959964) -> tuple[float, float]:
+    """Exact 95% Wilson score confidence interval (returned in percent [0, 100])."""
+    if n <= 0:
+        return (0.0, 0.0)
+    p = float(k) / float(n)
+    denom = 1.0 + (z * z) / float(n)
+    center = (p + (z * z) / (2.0 * float(n))) / denom
+    half = (z * np.sqrt((p * (1.0 - p) + (z * z) / (4.0 * float(n))) / float(n))) / denom
+    return (100.0 * max(0.0, center - half), 100.0 * min(1.0, center + half))
+
+
+def _weighted_bce_loss(probs: np.ndarray, y_bool: np.ndarray, v_mask: np.ndarray, w_pos: float, w_neg: float) -> float:
+    if not np.any(v_mask):
+        return 0.0
+    p = np.clip(probs[v_mask], 1e-7, 1.0 - 1e-7)
+    y = y_bool[v_mask].astype(np.float64)
+    sw = np.where(y_bool[v_mask], w_pos, w_neg)
+    return float(np.sum(sw * (-(y * np.log(p) + (1.0 - y) * np.log(1.0 - p)))) / max(np.sum(sw), 1e-9))
+
+
 def fit_evimo2_weighted_rnn(
     train_items: list[tuple[list[Stage1GridObs], np.ndarray, np.ndarray]],
     seed: int = 2028,
     epochs: int = 220,
-    lr: float = 0.015,
-    l2_reg: float = 5e-3,
+    lr: float = 0.012,
+    l2_reg: float = 2e-2,
+    in_drop: float = 0.20,
+    hid_drop: float = 0.20,
+    patience: int = 35,
+    val_idx: int = -1,
     hidden_dim: int = 12,
-) -> CompactElmanRnnBaseline:
+) -> tuple[CompactElmanRnnBaseline, int]:
     """Fine-tune the 402 B INT8 Elman RNN strictly on EV-IMO2 ``train/`` sequences.
 
-    Uses class-balanced per-window BCE loss over valid Vicon GT windows so the
-    low (~3%) hazard prevalence does not collapse predictions to all-zeros.
-    Uses canonicalized QR orthogonal initialization (identical across OSes).
+    Regularization against few-sequence memorization (zero ``eval/`` peeking):
+      - L2 weight decay (``l2_reg``)
+      - Inverted input & hidden dropout (``in_drop``, ``hid_drop``)
+      - Internal validation early stopping holding out 1 ``train/`` sequence
+        (default ``val_idx=-1`` -> ``train/03_000000``, 14 HAZ / 583 SAFE).
+      - Class-balanced per-window BCE loss + canonicalized QR init.
+    Returns ``(best_rnn, best_epoch)``.
     """
+    n_seq = len(train_items)
+    use_val = n_seq >= 2
+    if use_val:
+        vi = val_idx if val_idx >= 0 else n_seq - 1
+        fit_list = [train_items[i] for i in range(n_seq) if i != vi]
+        val_item = train_items[vi]
+    else:
+        fit_list = list(train_items)
+        val_item = train_items[0]
+
     rnn = CompactElmanRnnBaseline(hidden_dim=hidden_dim, lr=lr, l2_reg=l2_reg, epochs=epochs, seed=seed)
-    seqs_raw = [np.vstack([extract_snn_features(o) for o in obs_s]) for obs_s, _, _ in train_items]
-    F_all = np.vstack(seqs_raw)
+    fit_raw = [np.vstack([extract_snn_features(o) for o in obs_s]) for obs_s, _, _ in fit_list]
+    F_all = np.vstack(fit_raw)
     rnn.feat_mean = F_all.mean(axis=0)
     rnn.feat_std = np.maximum(F_all.std(axis=0), 1e-6)
-    seqs_n = [(r - rnn.feat_mean) / rnn.feat_std for r in seqs_raw]
+    fit_n = [(r - rnn.feat_mean) / rnn.feat_std for r in fit_raw]
+    val_n = (np.vstack([extract_snn_features(o) for o in val_item[0]]) - rnn.feat_mean) / rnn.feat_std
 
-    # Class-balanced weights strictly from EV-IMO2 train/ GT counts
-    y_all = np.concatenate([y[m] for _, y, m in train_items])
-    n_pos = max(1.0, float(np.sum(y_all)))
-    n_neg = max(1.0, float(np.sum(~y_all)))
+    y_fit = np.concatenate([y[m] for _, y, m in fit_list])
+    n_pos = max(1.0, float(np.sum(y_fit)))
+    n_neg = max(1.0, float(np.sum(~y_fit)))
     n_tot = n_pos + n_neg
     w_pos = 0.5 * n_tot / n_pos
     w_neg = 0.5 * n_tot / n_neg
 
+    # Separate class-balanced weights for internal val loss reporting
+    yv = val_item[1][val_item[2]]
+    vp = max(1.0, float(np.sum(yv)))
+    vn = max(1.0, float(np.sum(~yv)))
+    vw_pos = 0.5 * (vp + vn) / vp
+    vw_neg = 0.5 * (vp + vn) / vn
+
     rng = np.random.default_rng(seed)
-    in_dim = seqs_n[0].shape[1]
+    in_dim = fit_n[0].shape[1]
     h = hidden_dim
     rnn.w_xh = rng.normal(0.0, 1.0 / np.sqrt(in_dim), size=(in_dim, h))
     q, r = np.linalg.qr(rng.normal(0.0, 1.0, size=(h, h)))
@@ -530,6 +576,11 @@ def fit_evimo2_weighted_rnn(
     b1_a, b2_a, eps = 0.9, 0.999, 1e-8
     inv_n = 1.0 / n_tot
 
+    best_val_loss = float("inf")
+    best_epoch = 1
+    best_state = [p.copy() for p in params]
+    bad_epochs = 0
+
     for epoch in range(1, epochs + 1):
         dw_xh = np.zeros_like(rnn.w_xh)
         dw_hh = np.zeros_like(rnn.w_hh)
@@ -537,11 +588,20 @@ def fit_evimo2_weighted_rnn(
         dw_hy = np.zeros_like(rnn.w_hy)
         db_y = np.zeros_like(rnn.b_y)
 
-        for X_s, (_, y_bool, v_mask) in zip(seqs_n, train_items):
+        for X_s, (_, y_bool, v_mask) in zip(fit_n, fit_list):
             T = X_s.shape[0]
+            if in_drop > 0.0:
+                in_m = (rng.random(X_s.shape) >= in_drop) / (1.0 - in_drop)
+                X_in = X_s * in_m
+            else:
+                X_in = X_s
             hs = np.zeros((T + 1, h), dtype=np.float64)
+            h_masks = np.ones((T, h), dtype=np.float64)
+            if hid_drop > 0.0:
+                h_masks = (rng.random((T, h)) >= hid_drop) / (1.0 - hid_drop)
             for t in range(T):
-                hs[t + 1] = np.tanh(X_s[t] @ rnn.w_xh + hs[t] @ rnn.w_hh + rnn.b_h)
+                ht = np.tanh(X_in[t] @ rnn.w_xh + hs[t] @ rnn.w_hh + rnn.b_h)
+                hs[t + 1] = ht * h_masks[t]
             z = np.clip((hs[1:] @ rnn.w_hy + rnn.b_y)[:, 0], -20.0, 20.0)
             p = 1.0 / (1.0 + np.exp(-z))
             y_f = y_bool.astype(np.float64)
@@ -553,9 +613,10 @@ def fit_evimo2_weighted_rnn(
                 dz = dz_all[t]
                 dw_hy += hs[t + 1 : t + 2].T * dz
                 db_y += dz
-                dh = dh_next + rnn.w_hy[:, 0] * dz
-                dtanh = dh * (1.0 - hs[t + 1] * hs[t + 1])
-                dw_xh += X_s[t : t + 1].T @ dtanh[None, :]
+                dh = (dh_next + rnn.w_hy[:, 0] * dz) * h_masks[t]
+                raw_h = hs[t + 1] / np.maximum(h_masks[t], 1e-9) if hid_drop > 0.0 else hs[t + 1]
+                dtanh = dh * (1.0 - raw_h * raw_h)
+                dw_xh += X_in[t : t + 1].T @ dtanh[None, :]
                 dw_hh += hs[t : t + 1].T @ dtanh[None, :]
                 db_h += dtanh
                 dh_next = dtanh @ rnn.w_hh.T
@@ -574,7 +635,140 @@ def fit_evimo2_weighted_rnn(
             m_adam[idx] = b1_a * m_adam[idx] + (1.0 - b1_a) * grad
             v_adam[idx] = b2_a * v_adam[idx] + (1.0 - b2_a) * (grad * grad)
             param -= lr * (m_adam[idx] / (1.0 - b1_a**epoch)) / (np.sqrt(v_adam[idx] / (1.0 - b2_a**epoch)) + eps)
-    return rnn
+
+        if use_val and epoch >= 5:
+            h_v = np.zeros(h, dtype=np.float64)
+            pv = np.zeros(val_n.shape[0], dtype=np.float64)
+            for t in range(val_n.shape[0]):
+                h_v = np.tanh(val_n[t] @ rnn.w_xh + h_v @ rnn.w_hh + rnn.b_h)
+                zv = float(np.clip((h_v @ rnn.w_hy + rnn.b_y)[0], -20.0, 20.0))
+                pv[t] = 1.0 / (1.0 + np.exp(-zv))
+            vl = _weighted_bce_loss(pv, val_item[1], val_item[2], vw_pos, vw_neg)
+            if vl + 1e-4 < best_val_loss:
+                best_val_loss = vl
+                best_epoch = epoch
+                best_state = [p.copy() for p in params]
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
+                if bad_epochs >= patience:
+                    break
+
+    if use_val:
+        for param, saved in zip(params, best_state):
+            param[...] = saved
+    return rnn, best_epoch
+
+
+def fit_evimo2_weighted_mlp(
+    train_items: list[tuple[list[Stage1GridObs], np.ndarray, np.ndarray]],
+    seed: int = 2028,
+    epochs: int = 250,
+    lr: float = 0.015,
+    l2_reg: float = 2e-2,
+    hid_drop: float = 0.20,
+    patience: int = 35,
+    val_idx: int = -1,
+) -> tuple[CompactMlpBaseline, int]:
+    """Fine-tune the 310 B INT8 2L MLP strictly on EV-IMO2 ``train/`` with L2 + val early stopping."""
+    n_seq = len(train_items)
+    use_val = n_seq >= 2
+    if use_val:
+        vi = val_idx if val_idx >= 0 else n_seq - 1
+        fit_list = [train_items[i] for i in range(n_seq) if i != vi]
+        val_item = train_items[vi]
+    else:
+        fit_list = list(train_items)
+        val_item = train_items[0]
+
+    mlp = CompactMlpBaseline()
+    X_fit = np.vstack([extract_snn_features(o) for obs_s, _, _ in fit_list for o in obs_s])
+    y_fit = np.concatenate([y for _, y, _ in fit_list])
+    m_fit = np.concatenate([m for _, _, m in fit_list])
+    X_tr = X_fit[m_fit]
+    y_tr = y_fit[m_fit]
+
+    mlp.feat_mean = X_tr.mean(axis=0)
+    mlp.feat_std = np.maximum(X_tr.std(axis=0), 1e-6)
+    Xn = (X_tr - mlp.feat_mean) / mlp.feat_std
+    y_col = y_tr.astype(np.float64).reshape(-1, 1)
+
+    n_pos = max(1.0, float(np.sum(y_tr)))
+    n_neg = max(1.0, float(np.sum(~y_tr)))
+    sw = np.where(y_tr, 0.5 * y_tr.size / n_pos, 0.5 * y_tr.size / n_neg).reshape(-1, 1)
+
+    Xv = (np.vstack([extract_snn_features(o) for o in val_item[0]]) - mlp.feat_mean) / mlp.feat_std
+    yv = val_item[1][val_item[2]]
+    vp = max(1.0, float(np.sum(yv)))
+    vn = max(1.0, float(np.sum(~yv)))
+    vw_pos = 0.5 * (vp + vn) / vp
+    vw_neg = 0.5 * (vp + vn) / vn
+
+    rng = np.random.default_rng(seed)
+    h = mlp.cfg.hidden_dim
+    in_dim = Xn.shape[1]
+    mlp.w1 = rng.normal(0.0, np.sqrt(2.0 / in_dim), size=(in_dim, h))
+    mlp.b1 = np.zeros(h, dtype=np.float64)
+    mlp.w2 = rng.normal(0.0, np.sqrt(2.0 / h), size=(h, 1))
+    mlp.b2 = np.zeros(1, dtype=np.float64)
+    params = [mlp.w1, mlp.b1, mlp.w2, mlp.b2]
+    m_a = [np.zeros_like(p) for p in params]
+    v_a = [np.zeros_like(p) for p in params]
+    b1_a, b2_a, eps = 0.9, 0.999, 1e-8
+    inv_n = 1.0 / y_tr.size
+
+    best_vl = float("inf")
+    best_ep = 1
+    best_state = [p.copy() for p in params]
+    bad = 0
+
+    for ep in range(1, epochs + 1):
+        z1 = Xn @ mlp.w1 + mlp.b1
+        a1 = np.maximum(0.0, z1)
+        if hid_drop > 0.0:
+            dm = (rng.random(a1.shape) >= hid_drop) / (1.0 - hid_drop)
+            a1_d = a1 * dm
+        else:
+            dm = 1.0
+            a1_d = a1
+        z2 = np.clip(a1_d @ mlp.w2 + mlp.b2, -20.0, 20.0)
+        p_hat = 1.0 / (1.0 + np.exp(-z2))
+
+        dz2 = (p_hat - y_col) * sw * inv_n
+        dw2 = a1_d.T @ dz2 + l2_reg * mlp.w2
+        db2 = dz2.sum(axis=0)
+        da1 = (dz2 @ mlp.w2.T) * dm
+        dz1 = da1 * (z1 > 0.0)
+        dw1 = Xn.T @ dz1 + l2_reg * mlp.w1
+        db1 = dz1.sum(axis=0)
+        for idx, (param, grad) in enumerate(zip(params, (dw1, db1, dw2, db2))):
+            m_a[idx] = b1_a * m_a[idx] + (1.0 - b1_a) * grad
+            v_a[idx] = b2_a * v_a[idx] + (1.0 - b2_a) * (grad * grad)
+            param -= lr * (m_a[idx] / (1.0 - b1_a**ep)) / (np.sqrt(v_a[idx] / (1.0 - b2_a**ep)) + eps)
+
+        if use_val and ep >= 5:
+            _, _, pv = mlp._forward(Xv)
+            vl = _weighted_bce_loss(pv[:, 0], val_item[1], val_item[2], vw_pos, vw_neg)
+            if vl + 1e-4 < best_vl:
+                best_vl = vl
+                best_ep = ep
+                best_state = [p.copy() for p in params]
+                bad = 0
+            else:
+                bad += 1
+                if bad >= patience:
+                    break
+
+    if use_val:
+        for param, saved in zip(params, best_state):
+            param[...] = saved
+    return mlp, best_ep
+
+
+def stream_mlp_probs(mlp: CompactMlpBaseline, obs_seq: list[Stage1GridObs]) -> np.ndarray:
+    X = (np.vstack([extract_snn_features(o) for o in obs_seq]) - mlp.feat_mean) / mlp.feat_std
+    _, _, p = mlp._forward(X)
+    return p[:, 0]
 
 
 def stream_rnn_probs(rnn: CompactElmanRnnBaseline, obs_seq: list[Stage1GridObs]) -> np.ndarray:
@@ -864,54 +1058,76 @@ def _pool_ablation_row(label: str, items: list[Evimo2SeqResult], tau_div: float)
     )
 
 
+def _fmt_single_row(label: str, y: np.ndarray, preds: np.ndarray, stalls: str) -> str:
+    m = _binary_metrics(y, preds)
+    tp = int(m["tp"])
+    p_tot = int(np.sum(y))
+    fp = int(m["fp"])
+    n_tot = int(np.sum(~y))
+    rlo, rhi = wilson_ci_95(tp, p_tot)
+    flo, fhi = wilson_ci_95(fp, n_tot)
+    return (
+        f"{label:48s} | {tp:3d}/{p_tot:<3d} {m['recall']*100:5.1f}% [{rlo:4.1f},{rhi:4.1f}] "
+        f"| {m['precision']*100:5.1f}% | {m['f1']*100:5.1f}% "
+        f"| {fp:4d}/{n_tot:<4d} {m['fpr']*100:5.1f}% [{flo:4.1f},{fhi:4.1f}] | {stalls}"
+    )
+
+
+def _fmt_seed_row(label: str, y: np.ndarray, preds_per_seed: list[np.ndarray]) -> str:
+    ms = [_binary_metrics(y, pr) for pr in preds_per_seed]
+    p_tot = int(np.sum(y))
+    n_tot = int(np.sum(~y))
+    rec_a = np.array([m["recall"] * 100.0 for m in ms])
+    pre_a = np.array([m["precision"] * 100.0 for m in ms])
+    f1_a = np.array([m["f1"] * 100.0 for m in ms])
+    fpr_a = np.array([m["fpr"] * 100.0 for m in ms])
+    tp_m = float(np.mean([m["tp"] for m in ms]))
+    fp_m = float(np.mean([m["fp"] for m in ms]))
+    return (
+        f"{label:48s} | {tp_m:3.0f}/{p_tot:<3d} {rec_a.mean():4.1f}+-{rec_a.std():4.1f}%       "
+        f"| {pre_a.mean():4.1f}+-{pre_a.std():3.1f}% | {f1_a.mean():4.1f}+-{f1_a.std():3.1f}% "
+        f"| {fp_m:4.0f}/{n_tot:<4d} {fpr_a.mean():4.1f}+-{fpr_a.std():4.1f}%       | n/a"
+    )
+
+
 def _print_comparison_table(
     title: str,
     res_raw: list[Evimo2SeqResult],
     res_bafq: list[Evimo2SeqResult],
+    ft_mlp_preds_per_seed: list[np.ndarray],
     ft_rnn_preds_per_seed: list[np.ndarray],
     mlp_bytes: int,
     rnn_bytes: int,
 ) -> None:
     y = np.concatenate([r.gt_is_hazard[r.gt_valid] for r in res_bafq])
-    p_mlp = np.concatenate([r.mlp_pred[r.gt_valid] for r in res_raw])
-    p_rnn_zs = np.concatenate([r.rnn_pred[r.gt_valid] for r in res_raw])
+    p_mlp_raw = np.concatenate([r.mlp_pred[r.gt_valid] for r in res_raw])
+    p_rnn_raw = np.concatenate([r.rnn_pred[r.gt_valid] for r in res_raw])
     p_iris_raw = np.concatenate([r.iris_pred[r.gt_valid] for r in res_raw])
+    p_mlp_baf = np.concatenate([r.mlp_pred[r.gt_valid] for r in res_bafq])
+    p_rnn_baf = np.concatenate([r.rnn_pred[r.gt_valid] for r in res_bafq])
     p_iris_baf = np.concatenate([r.iris_pred[r.gt_valid] for r in res_bafq])
     st_raw = sum(r.wfst_stalls for r in res_raw)
     st_baf = sum(r.wfst_stalls for r in res_bafq)
 
     print(f"\n=== {title} (n={y.size} GT windows: {int(y.sum())} HAZ / {int((~y).sum())} SAFE) ===")
-    print(f"{'Model':46s} | {'Recall':>13s} | {'Prec':>13s} | {'F1':>13s} | {'FPR':>13s} | Stalls")
-    print("-" * 116)
-    for label, preds, st in (
-        (f"Zero-Shot Stateless 2L MLP ({mlp_bytes} B INT8)", p_mlp, "n/a"),
-        (f"Zero-Shot Compact Elman RNN ({rnn_bytes} B INT8)", p_rnn_zs, "n/a"),
-    ):
-        m = _binary_metrics(y, preds)
-        print(f"{label:46s} | {m['recall']*100:12.1f}% | {m['precision']*100:12.1f}% | {m['f1']*100:12.1f}% | {m['fpr']*100:12.1f}% | {st}")
-
-    # 5-seed fine-tuned RNN (mean +- std)
-    ms = [_binary_metrics(y, pr) for pr in ft_rnn_preds_per_seed]
-    rec_a = np.array([m["recall"] * 100.0 for m in ms])
-    pre_a = np.array([m["precision"] * 100.0 for m in ms])
-    f1_a = np.array([m["f1"] * 100.0 for m in ms])
-    fpr_a = np.array([m["fpr"] * 100.0 for m in ms])
-    print(
-        f"{f'EV-IMO2 FT Elman RNN ({rnn_bytes} B, 5-seed)':46s} | "
-        f"{rec_a.mean():5.1f}+-{rec_a.std():4.1f}% | {pre_a.mean():5.1f}+-{pre_a.std():4.1f}% | "
-        f"{f1_a.mean():5.1f}+-{f1_a.std():4.1f}% | {fpr_a.mean():5.1f}+-{fpr_a.std():4.1f}% | n/a"
-    )
-    for label, preds, st in (
-        ("IRIS-NS v1.0 Raw (8 KB VFT + 796 B WFST)", p_iris_raw, str(st_raw)),
-        ("IRIS-NS + BAF(5ms) + Quantile(0.95)", p_iris_baf, str(st_baf)),
-    ):
-        m = _binary_metrics(y, preds)
-        print(f"{label:46s} | {m['recall']*100:12.1f}% | {m['precision']*100:12.1f}% | {m['f1']*100:12.1f}% | {m['fpr']*100:12.1f}% | {st}")
+    print(f"{'Model (Stream)':48s} | {'TP/P  Recall [95% CI]':26s} | {'Prec':>10s} | {'F1':>10s} | {'FP/N   FPR [95% CI]':28s} | Stalls")
+    print("-" * 145)
+    print(_fmt_single_row(f"ZS 2L MLP ({mlp_bytes}B) [Raw v1.0]", y, p_mlp_raw, "n/a"))
+    print(_fmt_single_row(f"ZS Elman RNN ({rnn_bytes}B) [Raw v1.0]", y, p_rnn_raw, "n/a"))
+    print(_fmt_single_row("IRIS-NS v1.0 (8KB+796B) [Raw v1.0]", y, p_iris_raw, str(st_raw)))
+    print("-" * 145)
+    print(_fmt_single_row(f"ZS 2L MLP ({mlp_bytes}B) [BAF 5ms+q=0.95]", y, p_mlp_baf, "n/a"))
+    print(_fmt_single_row(f"ZS Elman RNN ({rnn_bytes}B) [BAF 5ms+q=0.95]", y, p_rnn_baf, "n/a"))
+    if ft_mlp_preds_per_seed:
+        print(_fmt_seed_row(f"Reg. FT 2L MLP ({mlp_bytes}B, 5-seed) [BAF+q]", y, ft_mlp_preds_per_seed))
+    if ft_rnn_preds_per_seed:
+        print(_fmt_seed_row(f"Reg. FT Elman RNN ({rnn_bytes}B, 5-seed) [BAF+q]", y, ft_rnn_preds_per_seed))
+    print(_fmt_single_row("IRIS-NS (8KB+796B) [BAF 5ms+q=0.95]", y, p_iris_baf, str(st_baf)))
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run frozen IRIS-NS v1.0 + Phase 2A Step 2 ablation on real EV-IMO2v2 sequences.")
-    parser.add_argument("--evimo2-dir", type=Path, default=Path("data/evimo2/left_camera/imo_ll"))
+    parser = argparse.ArgumentParser(description="Run frozen IRIS-NS v1.0 + Phase 2A Step 2.1 benchmark on real EV-IMO2v2 sequences.")
+    parser.add_argument("--evimo2-dir", type=Path, default=Path("data/evimo2/left_camera"))
     parser.add_argument("--out-plot", type=Path, default=Path("sim/phase2a_evimo2.png"))
     parser.add_argument("--tau-div", type=float, default=0.65)
     parser.add_argument("--dt-baf-us", type=int, default=5000)
@@ -934,19 +1150,24 @@ def main() -> int:
     kept_pre_total = kept_post_total = 0
 
     for sdir in seq_dirs:
-        tag = f"{sdir.parent.name}/{sdir.name}"
+        regime = sdir.parent.parent.name if sdir.parent.name in ("train", "eval") else "custom"
+        tag = f"{regime}/{sdir.parent.name}/{sdir.name}"
         print(f"  [1/2 RAW]  {tag}...", flush=True)
         seq_raw = load_evimo2_sequence(sdir, apply_baf=False, keep_gt_samples=0)
-        res_raw.append(evaluate_evimo2_sequence(seq_raw, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div, div_agg_mode="topk_mean"))
+        rr = evaluate_evimo2_sequence(seq_raw, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div, div_agg_mode="topk_mean")
+        rr.regime = regime
+        res_raw.append(rr)
 
         print(f"  [2/2 BAF]  {tag} (dt_baf={args.dt_baf_us} us)...", flush=True)
         seq_baf = load_evimo2_sequence(sdir, apply_baf=True, dt_baf_us=args.dt_baf_us, keep_gt_samples=5)
         kept_pre_total += int(seq_baf.x.size + seq_baf.baf_events_removed)
         kept_post_total += int(seq_baf.x.size)
         pct_k = 100.0 * seq_baf.x.size / max(1, seq_baf.x.size + seq_baf.baf_events_removed)
-        print(f"             kept {seq_baf.x.size:,}/{seq_baf.x.size + seq_baf.baf_events_removed:,} ({pct_k:.1f}%, stripped {100.0 - pct_k:.1f}% noise)", flush=True)
+        print(f"             kept {seq_baf.x.size:,}/{seq_baf.x.size + seq_baf.baf_events_removed:,} ({pct_k:.1f}%, stripped {100.0 - pct_k:.1f}% noise) | GT={rr.n_gt_haz}H/{rr.n_gt_safe}S", flush=True)
 
-        res_baf.append(evaluate_evimo2_sequence(seq_baf, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div, div_agg_mode="topk_mean"))
+        rb = evaluate_evimo2_sequence(seq_baf, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div, div_agg_mode="topk_mean")
+        rb.regime = regime
+        res_baf.append(rb)
         r_bq, obs_bq = evaluate_evimo2_sequence(
             seq_baf,
             mlp=mlp_zs,
@@ -957,17 +1178,28 @@ def main() -> int:
             div_quantile=args.div_quantile,
             return_obs=True,
         )
+        r_bq.regime = regime
         res_bafq.append(r_bq)
         obs_bafq_by_idx.append(obs_bq)
 
     baf_kept_pct = 100.0 * kept_post_total / max(1, kept_pre_total)
 
-    # Split strictly into train/ and held-out eval/
-    train_idx = [i for i, r in enumerate(res_bafq) if r.split == "train"]
+    # Strict separation: train ONLY on imo_ll/train/ (or train/ if single regime),
+    # hold out ALL eval/ sequences across both imo_ll and imo!
+    train_idx = [i for i, r in enumerate(res_bafq) if r.split == "train" and r.regime == "imo_ll"]
+    if not train_idx:
+        train_idx = [i for i, r in enumerate(res_bafq) if r.split == "train"]
     eval_idx = [i for i, r in enumerate(res_bafq) if r.split == "eval"]
+    eval_ll_idx = [i for i in eval_idx if res_bafq[i].regime == "imo_ll"]
+    eval_std_idx = [i for i in eval_idx if res_bafq[i].regime == "imo"]
 
     print(f"\n=== BAF({args.dt_baf_us/1000:.0f} ms) + Quantile(q={args.div_quantile:.2f}) Ablation (overall kept {baf_kept_pct:.1f}%) ===")
-    for s_name, idxs in (("EV-IMO2 train/ (00, 02, 03)", train_idx), ("EV-IMO2 HELD-OUT eval/ (01, 04)", eval_idx)):
+    for s_name, idxs in (
+        ("EV-IMO2 imo_ll train/ (calibration split)", train_idx),
+        ("HELD-OUT imo_ll eval/ (low-light)", eval_ll_idx),
+        ("HELD-OUT imo eval/ (standard-light)", eval_std_idx),
+        ("HELD-OUT POOLED eval/ (low + standard light)", eval_idx),
+    ):
         if not idxs:
             continue
         print(f"[{s_name}]")
@@ -975,51 +1207,52 @@ def main() -> int:
         print(_pool_ablation_row("+ BAF only (top-6)", [res_baf[i] for i in idxs], args.tau_div))
         print(_pool_ablation_row(f"+ BAF + q={args.div_quantile:.2f}", [res_bafq[i] for i in idxs], args.tau_div))
 
-    # Fine-tune 402 B Elman RNN strictly on EV-IMO2 train/ (5 canonicalized-QR seeds)
+    # Regularized 5-seed fine-tuning strictly on imo_ll/train/ (internal val early stopping)
     ft_seeds = (2028, 2029, 2030, 2031, 2032)
     train_items = [
         (obs_bafq_by_idx[i], res_bafq[i].gt_is_hazard, res_bafq[i].gt_valid)
         for i in train_idx
     ]
-    ft_preds_train: list[np.ndarray] = []
-    ft_preds_eval: list[np.ndarray] = []
-    ft_preds_all: list[np.ndarray] = []
-    if train_items:
-        print(f"\nFine-tuning 402 B Elman RNN strictly on EV-IMO2 train/ across 5 seeds {ft_seeds}...", flush=True)
-        for sd in ft_seeds:
-            ft_rnn = fit_evimo2_weighted_rnn(train_items, seed=sd)
-            pr_all = [stream_rnn_probs(ft_rnn, obs_bafq_by_idx[i]) >= 0.50 for i in range(len(res_bafq))]
-            ft_preds_train.append(np.concatenate([pr_all[i][res_bafq[i].gt_valid] for i in train_idx]))
-            if eval_idx:
-                ft_preds_eval.append(np.concatenate([pr_all[i][res_bafq[i].gt_valid] for i in eval_idx]))
-            ft_preds_all.append(np.concatenate([pr_all[i][res_bafq[i].gt_valid] for i in range(len(res_bafq))]))
+    # Pick internal val sequence = last train seq (train/03_000000: 14 HAZ / 583 SAFE)
+    val_local_idx = len(train_items) - 1
+    def _eval_preds(models_pr: list[list[np.ndarray]], idxs: list[int]) -> list[np.ndarray]:
+        if not idxs:
+            return []
+        return [np.concatenate([pr_s[i][res_bafq[i].gt_valid] for i in idxs]) for pr_s in models_pr]
 
-    if eval_idx:
+    ft_mlp_all: list[list[np.ndarray]] = []
+    ft_rnn_all: list[list[np.ndarray]] = []
+    mlp_eps: list[int] = []
+    rnn_eps: list[int] = []
+    if train_items:
+        val_name = res_bafq[train_idx[val_local_idx]].name
+        print(f"\nTraining regularized FT MLP & RNN strictly on imo_ll/train/ (internal val={val_name}, 5 seeds {ft_seeds})...", flush=True)
+        for sd in ft_seeds:
+            fm, em = fit_evimo2_weighted_mlp(train_items, seed=sd, val_idx=val_local_idx)
+            fr, er = fit_evimo2_weighted_rnn(train_items, seed=sd, val_idx=val_local_idx)
+            mlp_eps.append(em)
+            rnn_eps.append(er)
+            ft_mlp_all.append([stream_mlp_probs(fm, obs_bafq_by_idx[i]) >= 0.50 for i in range(len(res_bafq))])
+            ft_rnn_all.append([stream_rnn_probs(fr, obs_bafq_by_idx[i]) >= 0.50 for i in range(len(res_bafq))])
+        print(f"  Early-stop best epochs | FT MLP: {mlp_eps} | FT RNN: {rnn_eps}", flush=True)
+
+    for label, idxs in (
+        ("HELD-OUT imo_ll eval/ (low-light)", eval_ll_idx),
+        ("HELD-OUT imo eval/ (standard-light)", eval_std_idx),
+        ("HELD-OUT POOLED eval/ (low + standard light)", eval_idx),
+        ("EV-IMO2 imo_ll train/ (in-sample for FT)", train_idx),
+    ):
+        if not idxs:
+            continue
         _print_comparison_table(
-            "HELD-OUT EV-IMO2 eval/ (01_000001 + 04_000000)",
-            [res_raw[i] for i in eval_idx],
-            [res_bafq[i] for i in eval_idx],
-            ft_preds_eval,
+            label,
+            [res_raw[i] for i in idxs],
+            [res_bafq[i] for i in idxs],
+            _eval_preds(ft_mlp_all, idxs),
+            _eval_preds(ft_rnn_all, idxs),
             mlp_zs.memory_bytes_int8,
             rnn_zs.memory_bytes_int8,
         )
-    if train_idx:
-        _print_comparison_table(
-            "EV-IMO2 train/ (00, 02, 03 — in-sample for FT RNN)",
-            [res_raw[i] for i in train_idx],
-            [res_bafq[i] for i in train_idx],
-            ft_preds_train,
-            mlp_zs.memory_bytes_int8,
-            rnn_zs.memory_bytes_int8,
-        )
-    _print_comparison_table(
-        "ALL 5 EV-IMO2 Sequences (reference only; FT RNN saw train/)",
-        res_raw,
-        res_bafq,
-        ft_preds_all,
-        mlp_zs.memory_bytes_int8,
-        rnn_zs.memory_bytes_int8,
-    )
 
     total_stalls = sum(r.wfst_stalls for r in res_raw) + sum(r.wfst_stalls for r in res_baf) + sum(r.wfst_stalls for r in res_bafq)
     save_evimo2_plot(

@@ -84,32 +84,61 @@ The final `150 ms` (`[0.45, 0.60] s`, 15 frames) use **independent pre-tail/tail
 
 *(See the latest green GitHub Actions run for exact Patch 5.1 formal runtimes and 5-seed P&R numbers.)*
 
-## Phase 2A — Real EV-IMO2v2 Low-Light Sensor Benchmark (CC BY-SA 4.0)
+## Phase 2A — Real EV-IMO2v2 Benchmark (Low-Light & Standard-Light, CC BY-SA 4.0)
 
-Evaluates frozen **v1.0 (`v1.0-audit-clean`)** IRIS-NS (zero learned weights, zero EV-IMO2 tuning) on **5 real Prophesee Gen3 `640×480` low-light sequences** (`left_camera/imo_ll`, `6,459,883` projected `320×320` events, `1 kHz` MPU9250 IMU with empirically verified `R_cam_imu = diag(-1, -1, +1)`, and `60 Hz` Vicon depth/mask GT). Opt-in causal `3×3` DVS **BAF (`5 ms`)** and robust upper-quantile divergence pooling (**`q = 0.95`**) were calibrated **strictly on EV-IMO2 `train/` (`00, 02, 03`)** with zero peeking at held-out `eval/` (`01, 04`).
+Evaluates frozen **v1.0 (`v1.0-audit-clean`)** IRIS-NS (zero learned weights, zero EV-IMO2 tuning) on **13 real Prophesee Gen3 `640×480` sequences** (`79.1M` raw → `72.1M` BAF-kept projected `320×320` events, `1 kHz` MPU9250 IMU with empirically verified `R_cam_imu = diag(-1, -1, +1)`, and `60 Hz` Vicon depth/mask GT). Opt-in causal `3×3` DVS **BAF (`5 ms`)**, upper-quantile pooling (**`q = 0.95`**), and regularized fine-tuned MLP/RNN weights were calibrated **strictly on `imo_ll/train/`** (`00, 02, 03`; internal val early stopping on `train/03_000000`) with **zero peeking at any `eval/` sequence**.
 
-### BAF (`5 ms`) + Quantile (`q = 0.95`) Ablation (`76.5%` events kept, `23.5%` noise stripped)
+- **Dataset & License:** https://better-flow.github.io/evimo/download_evimo_2.html (**CC BY-SA 4.0**)
+  - Archives: `npz_left_camera_imo_ll.tar.gz` (`195.0 MB`), `npz_left_camera_imo.tar.gz` (`1,819.4 MB`), `npz_extrinsics.zip` (`0.67 MB`).
+  - `imo_ll/train/` (`3` seqs, `67H/2,039S`): `scene16_d_dyn_test_{00,02,03}_000000`.
+  - `imo_ll/eval/` (`2` seqs, `8H/569S`): `scene16_d_dyn_test_{01_000001,04_000000}`.
+  - `imo/eval/` (`8` seqs, `46H/2,736S`): `scene13_dyn_test_{00,05}_000000`, `scene14_dyn_test_{03,04,05}_000000`, `scene15_dyn_test_{01,02,05}_000000`.
+- **Simulation speed approximation:** `extract_evimo2_stage1_observations` caps fine-SAE trail regression per `10 ms` window at `max_events_per_win = 1200` via uniform `np.linspace` subsampling in Python (vs. event-by-event hardware streaming). On bright standard-light `imo` scenes (`1.5–2.5 Mev/s`), this subsampling thins event trails and compounds fixed-`5 ms` BAF saturation.
 
-| Split / Config | TTC MAE vs. Vicon GT | `div · TTC` Bias | Safe Wakeup Duty | IRIS Rec | IRIS Prec | IRIS F1 | IRIS Safe FPR | WFST Stalls |
+### BAF (`5 ms`) + Quantile (`q = 0.95`) Ablation (`91.1%` overall kept; `76.5%` on `imo_ll`, `92.1%` on `imo`)
+
+| Split / Config | TTC MAE vs. Vicon GT | `div · TTC` Bias | Safe Wakeup Duty | IRIS Rec | IRIS Prec | IRIS F1 | IRIS Safe FPR | Stalls |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `train/` Raw v1.0 (`top-6`) | `61.3%` | `2.75×` | `66.0%` | `67.2%` | `8.7%` | `15.4%` | `23.2%` | `0` |
-| `train/` + BAF (`5 ms`, `top-6`) | `44.1%` | `1.78×` | `43.2%` | `26.9%` | `9.4%` | `13.9%` | `8.5%` | `0` |
-| `train/` + BAF + `q = 0.95` | **`36.9%`** | **`1.43×`** | **`35.7%`** | `26.9%` | `9.4%` | `13.9%` | **`8.5%`** | **`0`** |
-| **Held-out `eval/` Raw v1.0 (`top-6`)** | `65.5%` | `3.35×` | `76.8%` | `100.0%` | `4.2%` | `8.1%` | `31.8%` | `0` |
-| **Held-out `eval/` + BAF (`5 ms`, `top-6`)** | `46.4%` | `1.72×` | `51.3%` | `50.0%` | `9.1%` | `15.4%` | `7.0%` | `0` |
-| **Held-out `eval/` + BAF + `q = 0.95`** | **`42.8%`** | **`1.63×`** | **`44.3%`** | `50.0%` | **`9.3%`** | **`15.7%`** | **`6.9%`** | **`0`** |
+| `imo_ll/train/` Raw v1.0 (`top-6`) | `61.3%` | `2.75×` | `66.0%` | `67.2%` | `8.7%` | `15.4%` | `23.2%` | `0` |
+| `imo_ll/train/` + BAF + `q = 0.95` | **`36.9%`** | **`1.43×`** | **`35.7%`** | `26.9%` | `9.4%` | `13.9%` | **`8.5%`** | `0` |
+| `imo_ll/eval/` Raw v1.0 (`top-6`) | `65.5%` | `3.35×` | `76.8%` | `100.0%` | `4.2%` | `8.1%` | `31.8%` | `0` |
+| `imo_ll/eval/` + BAF + `q = 0.95` | **`42.8%`** | **`1.63×`** | **`44.3%`** | `50.0%` | **`9.3%`** | **`15.7%`** | **`6.9%`** | `0` |
+| `imo/eval/` Raw v1.0 (`top-6`) | `61.7%` | `3.87×` | `99.0%` | `8.7%` | `0.4%` | `0.8%` | `32.7%` | `0` |
+| `imo/eval/` + BAF + `q = 0.95` | `64.2%` | **`1.72×`** | `92.5%` | `2.2%` | `0.1%` | `0.3%` | `24.6%` | `0` |
+| **Pooled `eval/` Raw v1.0 (`top-6`)** | `62.8%` | `3.50×` | `95.2%` | `22.2%` | `1.1%` | `2.1%` | `32.6%` | `0` |
+| **Pooled `eval/` + BAF + `q = 0.95`** | **`59.0%`** | **`1.67×`** | **`84.2%`** | `9.3%` | `0.7%` | `1.3%` | **`21.5%`** | **`0`** |
 
-### Held-Out EV-IMO2 `eval/` (`01 + 04`, `n = 577`: `8 HAZ / 569 SAFE`) vs. `train/`
+### Symmetric Held-Out `eval/` Comparison (Identical Streams: Both `Raw` & `BAF 5 ms + q = 0.95`)
 
-| Model | `eval/` Rec | `eval/` Prec | `eval/` F1 | `eval/` FPR | `train/` F1 / FPR | WFST Stalls |
-|---|---:|---:|---:|---:|---:|---:|
-| Zero-Shot Stateless 2L MLP (`310 B` INT8) | `50.0%` | `1.1%` | `2.1%` | `64.5%` | `3.1%` / `61.4%` | n/a |
-| Zero-Shot Compact Elman RNN (`402 B` INT8) | `0.0%` | `0.0%` | `0.0%` | `45.0%` | `5.4%` / `56.5%` | n/a |
-| EV-IMO2 FT Elman RNN (`402 B`, 5-seed BPTT) | `0.0 ± 0.0%` | `0.0 ± 0.0%` | `0.0 ± 0.0%` | `8.9 ± 5.0%` | `92.4 ± 0.9%` / `0.5%` | n/a |
-| IRIS-NS v1.0 Raw (`8 KB` VFT + `796 B` WFST) | **`100.0%`** | `4.2%` | `8.1%` | `31.8%` | `15.4%` / `23.2%` | **`0`** |
-| **IRIS-NS + BAF(`5 ms`) + `q = 0.95`** | `50.0%` | **`9.3%`** | **`15.7%`** | **`6.9%`** | `13.9%` / `8.5%` | **`0`** |
+Regularized fine-tuned baselines train strictly on `imo_ll/train/` (`00, 02` train; `03` internal val early stopping, L2 = `2e-2`, dropout = `0.20`, 5 seeds `2028..2032`; best epochs: MLP `[7,11,7,5,7]`, RNN `[10,5,8,10,8]`).
 
-*Honest note:* With only 3 training sequences (`67` positive windows), the class-balanced `402 B` Elman RNN strongly overfits `train/` (`92.4%` F1, `100.0%` recall) and collapses to `0.0%` recall / `0.0%` F1 on unseen `eval/`, while synthetic-trained zero-shot neural baselines fail with `45.0–64.5%` FPR. IRIS-NS + on-chip-style BAF & `q = 0.95` requires **zero EV-IMO2 weight updates**, **`0` MACs**, **`≤ 140 cyc` proven WCET**, and **`0` WFST stalls**, achieving the best held-out Precision (`9.3%`), F1 (`15.7%`), and lowest Safe FPR (`6.9%`). (See `sim/phase2a_evimo2.png`.)
+#### Held-Out Low-Light `imo_ll/eval/` (`n = 577`: `8 HAZ / 569 SAFE`)
+
+| Model (Stream) | TP/P | Recall [95% CI] | Prec | F1 | FP/N | FPR [95% CI] | Stalls |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ZS 2L MLP (`310 B`) [`Raw`] | 4/8 | `50.0%` [21.5, 78.5] | `1.1%` | `2.1%` | 367/569 | `64.5%` [60.5, 68.3] | n/a |
+| ZS Elman RNN (`402 B`) [`Raw`] | 0/8 | `0.0%` [0.0, 32.4] | `0.0%` | `0.0%` | 256/569 | `45.0%` [41.0, 49.1] | n/a |
+| IRIS-NS v1.0 [`Raw`] | 8/8 | `100.0%` [67.6, 100.0] | `4.2%` | `8.1%` | 181/569 | `31.8%` [28.1, 35.7] | `0` |
+| ZS 2L MLP (`310 B`) [`BAF+q`] | 8/8 | `100.0%` [67.6, 100.0] | `1.5%` | `3.0%` | 512/569 | `90.0%` [87.2, 92.2] | n/a |
+| ZS Elman RNN (`402 B`) [`BAF+q`] | 8/8 | `100.0%` [67.6, 100.0] | `2.6%` | `5.0%` | 303/569 | `53.3%` [49.1, 57.3] | n/a |
+| Reg. FT 2L MLP (`310 B`, 5-seed) [`BAF+q`] | 8/8 | `95.0 ± 10.0%` | `3.5 ± 0.5%` | `6.7 ± 0.9%` | 214/569 | `37.5 ± 6.0%` | n/a |
+| Reg. FT Elman RNN (`402 B`, 5-seed) [`BAF+q`] | 8/8 | `100.0 ± 0.0%` | `3.9 ± 0.6%` | `7.5 ± 1.2%` | 204/569 | `35.9 ± 7.0%` | n/a |
+| **IRIS-NS (`8 KB + 796 B`) [`BAF+q`]** | 4/8 | `50.0%` [21.5, 78.5] | **`9.3%`** | **`15.7%`** | **39/569** | **`6.9%`** [5.1, 9.2] | **`0`** |
+
+#### Held-Out Pooled `eval/` (`imo_ll` + `imo`, `n = 3,359`: `54 HAZ / 3,305 SAFE`)
+
+| Model (Stream) | TP/P | Recall [95% CI] | Prec | F1 | FP/N | FPR [95% CI] | Stalls |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ZS 2L MLP (`310 B`) [`Raw`] | 4/54 | `7.4%` [2.9, 17.6] | `0.8%` | `1.4%` | 517/3,305 | `15.6%` [14.4, 16.9] | n/a |
+| ZS Elman RNN (`402 B`) [`Raw`] | 46/54 | `85.2%` [73.4, 92.3] | `2.5%` | `4.9%` | 1,788/3,305 | `54.1%` [52.4, 55.8] | n/a |
+| IRIS-NS v1.0 [`Raw`] | 12/54 | `22.2%` [13.2, 34.9] | `1.1%` | `2.1%` | 1,077/3,305 | `32.6%` [31.0, 34.2] | `0` |
+| ZS 2L MLP (`310 B`) [`BAF+q`] | 8/54 | `14.8%` [7.7, 26.6] | `0.9%` | `1.8%` | 835/3,305 | `25.3%` [23.8, 26.8] | n/a |
+| ZS Elman RNN (`402 B`) [`BAF+q`] | 54/54 | `100.0%` [93.4, 100.0] | `2.6%` | `5.1%` | 2,010/3,305 | `60.8%` [59.1, 62.5] | n/a |
+| Reg. FT 2L MLP (`310 B`, 5-seed) [`BAF+q`] | 27/54 | `50.0 ± 31.8%` | `1.8 ± 0.9%` | `3.4 ± 1.6%` | 1,540/3,305 | `46.6 ± 21.6%` | n/a |
+| Reg. FT Elman RNN (`402 B`, 5-seed) [`BAF+q`] | 38/54 | `71.1 ± 18.2%` | `1.6 ± 0.3%` | `3.1 ± 0.6%` | 2,318/3,305 | `70.1 ± 6.6%` | n/a |
+| **IRIS-NS (`8 KB + 796 B`) [`BAF+q`]** | 5/54 | `9.3%` [4.0, 19.9] | `0.7%` | `1.3%` | 711/3,305 | `21.5%` [20.1, 22.9] | **`0`** |
+
+*Honest cross-lighting finding:* Regularization cured the `402 B` RNN's `0.0%` collapse on same-regime low-light `imo_ll/eval/` (`100.0%` recall, `7.5%` F1 vs. IRIS-NS `15.7%` F1 / `6.9%` FPR). However, on bright standard-light `imo/eval/` (`2,782` windows, `1.5–2.5 Mev/s`), **every model fails** (`F1 ≤ 5.7%`, `FPR` up to `77.3%`) because fixed `5 ms` BAF saturates (`92.5%` Safe wakeup) and `max_events_per_win = 1200` subsamples dense trails. Next step (Phase 2A Step 3): rate-adaptive BAF/refractory filtering, full event-rate trail flow (removing the `1200`-event cap), and cross-lighting real-data calibration. (See `sim/phase2a_evimo2.png`.)
 
 ## Phase 1C — Video-to-DVS Proxy & Real DSEC-Detection Status
 
