@@ -1313,12 +1313,16 @@ def main() -> int:
     parser.add_argument("--s4-baf-p", type=float, default=0.20)
     parser.add_argument("--eig-ratio-min", type=float, default=0.22)
     parser.add_argument("--div-quantile", type=float, default=0.95)
+    parser.add_argument("--stage1-mode", choices=("default", "cluster_ttc"), default="default")
     args = parser.parse_args()
 
     seq_dirs = sorted(p for p in args.evimo2_dir.rglob("*") if p.is_dir() and (p / "dataset_info.npz").exists())
     if not seq_dirs:
         print(f"ERROR: No EV-IMO2v2 sequences found under {args.evimo2_dir}", file=sys.stderr)
         return 1
+
+    if args.stage1_mode == "cluster_ttc":
+        return _run_cluster_ttc_benchmark(args, seq_dirs)
 
     print("Training frozen v1.0 zero-shot baselines strictly on synthetic TRAIN_SEEDS...", flush=True)
     mlp_zs, rnn_zs = train_frozen_v1_baselines()
@@ -1488,6 +1492,179 @@ def main() -> int:
     )
     print(f"\nSaved diagnostic plot: {args.out_plot}")
     return 0 if total_stalls == 0 else 1
+
+
+def _eval_obs_with_frozen_iris(
+    seq: Evimo2Sequence,
+    obs_on: list[Stage1GridObs],
+    div_on: np.ndarray,
+    gyro_deg: np.ndarray,
+    tau_div: float,
+    regime: str,
+) -> Evimo2SeqResult:
+    """Feed precomputed Stage1GridObs into untouched frozen VftEncoder + WfstParser."""
+    t_s = np.array([o.t_s for o in obs_on], dtype=np.float64)
+    ttc_est_on = np.array([o.ttc_est_ms for o in obs_on], dtype=np.int32)
+    ttc_gt_s, dz_dt_mps, gt_labels, gt_valid = sample_window_gt_labels(seq.gt, t_s)
+    gt_is_haz = gt_labels == GT_LOOMING_HAZARD
+
+    vft = VftEncoder(VftConfig())
+    wfst = WfstParser(beam_width=4, state_ttl_ms=50, lambda_drop_q8=48)
+    vft.reset()
+    wfst.reset()
+
+    n_w = len(obs_on)
+    iris_codes = np.zeros(n_w, dtype=np.int32)
+    iris_pred = np.zeros(n_w, dtype=bool)
+    for i, obs in enumerate(obs_on):
+        t_ms = int(round(obs.t_s * 1000.0))
+        vft.write_vft(obs)
+        syms = vft.readout_symbols()
+        tokens = wfst.step_frame(syms, timestamp_ms=t_ms, ttc_est_ms=obs.ttc_est_ms)
+        code = 0
+        hz = False
+        for tok in tokens:
+            if tok.predicate_id in HAZARD_PREDS:
+                hz = True
+                code = 1
+            elif tok.predicate_id == int(PredicateId.OCCLUDED_BARRIER_SAFE):
+                code = 2
+            elif tok.predicate_id == int(PredicateId.BENIGN_EXPANSION):
+                code = 3
+            elif tok.predicate_id == int(PredicateId.CROSSING_FAST):
+                code = 4
+        iris_codes[i] = code
+        iris_pred[i] = hz
+
+    safe_mask = gt_valid & (~gt_is_haz)
+    bg_on = div_on[safe_mask] if np.any(safe_mask) else div_on
+    m_iris = _binary_metrics(gt_is_haz[gt_valid], iris_pred[gt_valid])
+    zero_m = _binary_metrics(gt_is_haz[gt_valid], np.zeros(int(np.sum(gt_valid)), dtype=bool))
+    return Evimo2SeqResult(
+        name=seq.name,
+        split=seq.split,
+        duration_s=seq.duration_s,
+        raw_events=seq.raw_event_count,
+        kept_events=int(seq.x.size),
+        hot_pixels_removed=seq.hot_pixels_removed,
+        peak_gyro_deg_s=float(np.max(gyro_deg)) if gyro_deg.size else 0.0,
+        rms_gyro_deg_s=float(np.sqrt(np.mean(gyro_deg * gyro_deg))) if gyro_deg.size else 0.0,
+        imo_mask_ids=seq.imo_mask_ids,
+        t_s=t_s,
+        gyro_mag_deg_s=gyro_deg,
+        div_peak_on=div_on,
+        div_peak_off=div_on,
+        ttc_est_ms_on=ttc_est_on,
+        ttc_est_ms_off=ttc_est_on,
+        ttc_gt_s=ttc_gt_s,
+        dz_dt_mps=dz_dt_mps,
+        gt_valid=gt_valid,
+        gt_is_hazard=gt_is_haz,
+        iris_codes=iris_codes,
+        iris_pred=iris_pred,
+        mlp_pred=np.zeros(n_w, dtype=bool),
+        rnn_pred=np.zeros(n_w, dtype=bool),
+        wfst_stalls=int(wfst.syntax_stalls),
+        imu_on_bg_div_mean=float(np.mean(bg_on)) if bg_on.size else 0.0,
+        imu_off_bg_div_mean=float(np.mean(bg_on)) if bg_on.size else 0.0,
+        imu_on_bg_div_p95=float(np.percentile(bg_on, 95)) if bg_on.size else 0.0,
+        imu_off_bg_div_p95=float(np.percentile(bg_on, 95)) if bg_on.size else 0.0,
+        imu_on_wakeup_duty=float(np.mean(div_on >= tau_div)) if div_on.size else 0.0,
+        imu_off_wakeup_duty=float(np.mean(div_on >= tau_div)) if div_on.size else 0.0,
+        imu_on_safe_wakeup_duty=float(np.mean(bg_on >= tau_div)) if bg_on.size else 0.0,
+        imu_off_safe_wakeup_duty=float(np.mean(bg_on >= tau_div)) if bg_on.size else 0.0,
+        ttc_mae_on_pct=_ttc_mae_pct(ttc_est_on, ttc_gt_s, dz_dt_mps, gt_valid),
+        ttc_mae_off_pct=_ttc_mae_pct(ttc_est_on, ttc_gt_s, dz_dt_mps, gt_valid),
+        n_valid=int(np.sum(gt_valid)),
+        n_gt_haz=int(np.sum(gt_is_haz[gt_valid])),
+        n_gt_safe=int(np.sum((~gt_is_haz)[gt_valid])),
+        metrics_iris=m_iris,
+        metrics_mlp=zero_m,
+        metrics_rnn=zero_m,
+        regime=regime,
+    )
+
+
+def _run_cluster_ttc_benchmark(args: argparse.Namespace, seq_dirs: list[Path]) -> int:
+    """Symmetric 13-seq comparison: Raw v1.0 vs. Step 4 (4a8491e) vs. Cluster-TTC (exp)."""
+    from sim.stage1_cluster_ttc import ClusterTtcConfig, extract_cluster_ttc_observations, hardware_budget_report
+
+    print("Training frozen v1.0 zero-shot baselines strictly on synthetic TRAIN_SEEDS...", flush=True)
+    mlp_zs, rnn_zs = train_frozen_v1_baselines()
+    cfg_ct = ClusterTtcConfig(tau_div=args.tau_div)
+    print(f"Cluster-TTC config (calibrated strictly on imo_ll/train/): {cfg_ct}", flush=True)
+    print(f"Hardware budget: {hardware_budget_report(cfg_ct)}", flush=True)
+
+    res_raw: list[Evimo2SeqResult] = []
+    res_s4: list[Evimo2SeqResult] = []
+    res_ct: list[Evimo2SeqResult] = []
+    pre_list: list[int] = []
+    s4_kept_list: list[int] = []
+
+    for sdir in seq_dirs:
+        regime = sdir.parent.parent.name if sdir.parent.name in ("train", "eval") else "custom"
+        tag = f"{regime}/{sdir.parent.name}/{sdir.name}"
+        print(f"  [RAW / S4 / CLUSTER-TTC] {tag}...", flush=True)
+        seq_raw = load_evimo2_sequence(sdir, apply_baf=False, keep_gt_samples=0)
+        pre_list.append(int(seq_raw.x.size))
+        rr = evaluate_evimo2_sequence(seq_raw, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div, div_agg_mode="topk_mean", use_full_sae=False)
+        rr.regime = regime
+        res_raw.append(rr)
+
+        seq_s4 = load_evimo2_sequence(
+            sdir,
+            apply_refractory=True,
+            dt_ref_us=args.s4_dt_ref_us,
+            apply_adaptive_baf=True,
+            dt_baf_us=args.dt_baf_us,
+            baf_p_target=args.s4_baf_p,
+            keep_gt_samples=0,
+        )
+        s4_kept_list.append(int(seq_s4.x.size))
+        r4 = evaluate_evimo2_sequence(
+            seq_s4, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div,
+            div_agg_mode="quantile", div_quantile=args.div_quantile,
+            use_full_sae=True, eig_ratio_min=args.eig_ratio_min, use_foe_sub=True,
+        )
+        r4.regime = regime
+        res_s4.append(r4)
+
+        obs_ct, pk_ct, gyro_ct = extract_cluster_ttc_observations(seq_s4, cfg=cfg_ct, use_imu_comp=True)
+        rc = _eval_obs_with_frozen_iris(seq_s4, obs_ct, pk_ct, gyro_ct, tau_div=args.tau_div, regime=regime)
+        res_ct.append(rc)
+
+    train_idx = [i for i, r in enumerate(res_s4) if r.split == "train" and r.regime == "imo_ll"]
+    eval_idx = [i for i, r in enumerate(res_s4) if r.split == "eval"]
+    eval_ll_idx = [i for i in eval_idx if res_s4[i].regime == "imo_ll"]
+    eval_std_idx = [i for i in eval_idx if res_s4[i].regime == "imo"]
+
+    def _kp(idxs: list[int]) -> float:
+        return 100.0 * sum(s4_kept_list[i] for i in idxs) / max(1, sum(pre_list[i] for i in idxs))
+
+    print("\n=== Symmetric 13-Seq EV-IMO2v2 Comparison: Raw v1.0 vs Step 4 (4a8491e) vs Cluster-TTC (exp) ===")
+    for s_name, idxs in (
+        ("EV-IMO2 imo_ll train/ (calibration split)", train_idx),
+        ("HELD-OUT imo_ll eval/ (low-light)", eval_ll_idx),
+        ("HELD-OUT imo eval/ (standard-light)", eval_std_idx),
+        ("HELD-OUT POOLED eval/ (low + standard light)", eval_idx),
+    ):
+        if not idxs:
+            continue
+        kp = _kp(idxs)
+        print(f"\n[{s_name}]")
+        print(_pool_ablation_row("1. Raw v1.0 (top-6)", [res_raw[i] for i in idxs], args.tau_div, 100.0))
+        print(_pool_ablation_row("2. Step 4 (4a8491e)", [res_s4[i] for i in idxs], args.tau_div, kp))
+        print(_pool_ablation_row("3. Cluster-TTC (exp)", [res_ct[i] for i in idxs], args.tau_div, kp))
+        print("-" * 145)
+        for lbl, grp in (("Raw v1.0", res_raw), ("Step 4 (4a8491e)", res_s4), ("Cluster-TTC (exp)", res_ct)):
+            y = np.concatenate([grp[i].gt_is_hazard[grp[i].gt_valid] for i in idxs])
+            p = np.concatenate([grp[i].iris_pred[grp[i].gt_valid] for i in idxs])
+            st = sum(grp[i].wfst_stalls for i in idxs)
+            print(_fmt_single_row(f"IRIS-NS [{lbl}]", y, p, str(st)))
+
+    tot_stalls = sum(r.wfst_stalls for r in res_raw) + sum(r.wfst_stalls for r in res_s4) + sum(r.wfst_stalls for r in res_ct)
+    print(f"\nTotal WFST stalls across all 3 pipelines x 13 sequences: {tot_stalls}")
+    return 0 if tot_stalls == 0 else 1
 
 
 if __name__ == "__main__":
