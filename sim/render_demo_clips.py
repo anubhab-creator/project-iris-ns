@@ -964,7 +964,8 @@ def render_phase1c_foe(
     print(f"[3/3] Converting {video_path.name} ({duration_s:.1f} s) via log-intensity DVS + Bilateral FOE...", flush=True)
     ev = video_to_events(video_path, duration_sec=duration_s, return_rgb_frames=True)
     seq = events_to_dsec_sequence(ev, name=video_path.stem)
-    res = evaluate_dsec_sequence(seq)
+    res = evaluate_dsec_sequence(seq, record_debug_maps=True)
+    assert res.div_maps is not None and res.div_maps.size > 0, "Expected populated res.div_maps with record_debug_maps=True"
     rgb_all = np.asarray(ev["rgb_frames"], dtype=np.uint8)
     fps_vid = float(ev["fps"])
     n_vid = int(rgb_all.shape[0])
@@ -976,7 +977,16 @@ def render_phase1c_foe(
     ev_t = np.asarray(ev["t_us"], dtype=np.int64)
     ev_p = np.asarray(ev["p"], dtype=np.int8)
     dt_us = 1_000_000.0 / max(fps_vid, 1e-6)
-    div_max = max(1.5, float(np.max(res.div_maps))) if res.div_maps is not None and res.div_maps.size else 1.5
+    div_max = max(1.0, float(np.percentile(res.div_maps, 99.5)))
+    wfst_code_labels = {
+        0: "SAFE / IDLE",
+        1: "HAZARD",
+        2: "BARRIER_SAFE",
+        3: "BENIGN_EXP",
+        4: "CROSSING_SAFE",
+    }
+    t1_wake_col = "#facc15"   # Bright yellow (distinct from rose/red & emerald)
+    wfst_haz_col = "#f43f5e"  # Rose
 
     rgb_frames: list[np.ndarray] = []
     fig = plt.figure(figsize=(12.8, 7.2), dpi=100, facecolor=BG_DARK)
@@ -993,6 +1003,10 @@ def render_phase1c_foe(
         si = int(np.clip(np.searchsorted(res.t_s, t_s, side="left"), 0, res.t_s.size - 1))
         wake = bool(res.wakeup[si])
         foe_val = float(res.foe_bg_trace[si]) if res.foe_bg_trace is not None else 0.0
+        w_code = int(res.iris_pred_codes[si]) if si < len(res.iris_pred_codes) else 0
+        w_label = wfst_code_labels.get(w_code, "SAFE / IDLE")
+        w_col = wfst_haz_col if w_code == 1 else GREEN_SAFE
+        t1_col = t1_wake_col if wake else GREEN_SAFE
 
         for ax in (ax_rgb, ax_dvs):
             ax.clear()
@@ -1000,14 +1014,15 @@ def render_phase1c_foe(
 
         fig.text(
             0.04, 0.94,
-            f"PROJECT IRIS-NS  |  PHASE 1C REAL VIDEO -> LOG-INTENSITY DVS + BILATERAL FOE",
+            "PROJECT IRIS-NS  |  PHASE 1C REAL VIDEO -> LOG-INTENSITY DVS + BILATERAL FOE",
             color=TEXT_MAIN, fontsize=12.4, fontweight="bold", family="monospace",
         )
         fig.text(
             0.04, 0.905,
-            f"Clip: {video_path.name}  |  t={t_s:.2f} s  |  Status: {'WAKE' if wake else 'SLEEP'}  |  "
-            f"FOE bg={foe_val:.2f}/s  |  Wake Duty={res.wakeup_duty_cycle * 100:.1f}%  |  {res.wfst_stalls} STALLS",
-            color=AMBER if wake else GREEN_SAFE, fontsize=8.6, family="monospace",
+            f"Clip: {video_path.name}  |  t={t_s:.2f} s  |  "
+            f"Tier-1 Gate: {'WAKE' if wake else 'SLEEP'}  |  Stage-3 WFST: {w_label}  |  "
+            f"FOE_bg={foe_val:.2f}/s  |  Wake Duty={res.wakeup_duty_cycle * 100:.1f}%  |  {res.wfst_stalls} STALLS",
+            color=t1_col, fontsize=8.1, family="monospace",
         )
 
         ax_rgb.imshow(rgb_all[fi])
@@ -1017,17 +1032,35 @@ def render_phase1c_foe(
 
         dvs_img = _render_dvs_canvas(ev_x[i0:i1], ev_y[i0:i1], ev_p[i0:i1])
         ax_dvs.imshow(dvs_img, extent=(0, 320, 320, 0), interpolation="nearest")
-        if res.div_maps is not None:
-            ax_dvs.imshow(res.div_maps[si], extent=(0, 320, 320, 0), cmap="inferno", alpha=0.40, vmin=0.0, vmax=div_max, interpolation="nearest")
+        dm = res.div_maps[si]
+        # Mask exact zero cells so background events stay crisp cyan/rose while active hotspots glow in inferno
+        dm_masked = np.ma.masked_less_equal(dm, 0.05)
+        ax_dvs.imshow(dm_masked, extent=(0, 320, 320, 0), cmap="inferno", alpha=0.58, vmin=0.0, vmax=div_max, interpolation="nearest")
+        # Side-by-side non-overlapping badges: Tier-1 Gate vs Stage-3 WFST
         ax_dvs.text(
-            8, 22,
-            f"Wake: {'WAKE' if wake else 'SLEEP'}  FOE_bg={foe_val:.2f}/s  div={res.div_peak[si]:.2f}/s",
-            color=AMBER if wake else GREEN_SAFE, fontsize=7.8, fontweight="bold", family="monospace",
-            bbox=dict(boxstyle="round,pad=0.22", facecolor="#0f172a", edgecolor=BORDER_COL, alpha=0.88),
+            0.025, 0.97,
+            f"Tier-1 Gate: {'WAKE' if wake else 'SLEEP'}",
+            transform=ax_dvs.transAxes, ha="left", va="top",
+            color=t1_col, fontsize=7.6, fontweight="bold", family="monospace",
+            bbox=dict(boxstyle="round,pad=0.26", facecolor="#0f172a", edgecolor=t1_col, linewidth=1.1, alpha=0.92),
+        )
+        ax_dvs.text(
+            0.975, 0.97,
+            f"Stage-3 WFST: {w_label}",
+            transform=ax_dvs.transAxes, ha="right", va="top",
+            color=w_col, fontsize=7.6, fontweight="bold", family="monospace",
+            bbox=dict(boxstyle="round,pad=0.26", facecolor="#0f172a", edgecolor=w_col, linewidth=1.1, alpha=0.92),
+        )
+        ax_dvs.text(
+            0.025, 0.03,
+            f"FOE_bg={foe_val:.2f}/s  div={res.div_peak[si]:.2f}/s  |  {res.wfst_stalls} WFST stalls",
+            transform=ax_dvs.transAxes, ha="left", va="bottom",
+            color=TEXT_MAIN, fontsize=7.2, family="monospace",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="#0f172a", edgecolor=BORDER_COL, alpha=0.90),
         )
         ax_dvs.set_xticks([])
         ax_dvs.set_yticks([])
-        _style_ax(ax_dvs, "RIGHT: Emulated DVS ON/OFF + Excess Divergence")
+        _style_ax(ax_dvs, "RIGHT: Emulated DVS ON/OFF + Excess Divergence (inferno)")
 
         fig.text(
             0.04, 0.035,
