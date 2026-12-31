@@ -11,6 +11,11 @@ Generated directly from the frozen pipeline (`v1.0-audit-clean` + Phase 2A Step 
 | ![Phase 1A-Temporal 150 ms occlusion race](assets/demos/demo_occlusion_race.gif) | ![EV-IMO2v2 Raw v1.0 vs Step 4](assets/demos/demo_evimo2_step4.gif) |
 | Unseen `LOOM_INTO_OCCLUSION_HAZARD` (`seed=800`, `60` frames, `0` stalls). `IRIS-NS` (`0` MACs, `≤ 140 cyc`) holds `HAZARD` across the `150 ms` identical-tail occlusion (`Cohen's d = +0.0019`) via `S_OCCL_HOLD` while the `310 B` Stateless MLP drops to `SAFE`. | Held-out `imo_ll/eval/scene16_d_dyn_test_04_000000` (`t = 0.99–1.73 s`, `75` frames, `69.8%` events kept, `0` stalls). Side-by-side Raw v1.0 (`top-6`) vs. Step 4 (`Ref 600 µs + AdapBAF p=0.20 + 2×2 ST r_eig ≥ 0.22 + Bilateral FOE`) with live Vicon GT TTC. |
 
+<p align="center">
+  <img src="assets/demos/demo_phase1c_foe.gif" alt="Phase 1C real dashcam RGB + v2e Farneback DVS + Bilateral FOE" width="720" /><br/>
+  <sub><b>Phase 1C Real Dashcam (<code>real_dashcam.mp4</code>):</b> RGB frame + <code>v2e</code> Farneback log-intensity DVS events + Bilateral FOE <code>SLEEP</code>/<code>WAKE</code> gating (<code>98.0% → 40.6%</code> wakeup reduction on <code>5.0 s</code> clip; <code>37.0%</code> wake duty on rendered <code>4.0 s</code> slice; <code>0</code> WFST stalls).</sub>
+</p>
+
 Regenerate locally (GIFs in `assets/demos/`, `1280×720` MP4s in git-ignored `data/demos/`; also renders `demo_phase1c_foe.gif` when `data/real_clips/` is present):
 ```bash
 python sim/render_demo_clips.py --all

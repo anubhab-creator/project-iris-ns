@@ -522,9 +522,15 @@ def render_occlusion_race(
         ax_dvs.imshow(div8, extent=(0, 320, 320, 0), cmap="inferno", alpha=0.40, vmin=0.0, vmax=div_vmax, interpolation="nearest")
         ttc_str = f"{obs.ttc_est_ms} ms" if obs.ttc_est_ms != IRIS_TTC_NONE else "NONE"
         ax_dvs.text(
-            8, 22,
-            f"TTC=2/div: {ttc_str}   IMU wy={fd['wy_deg']:+5.1f} deg/s",
-            color=TEXT_MAIN, fontsize=8.0, family="monospace",
+            0.03,
+            0.96,
+            f"TTC=2/div: {ttc_str}\nIMU wy={fd['wy_deg']:+5.1f} deg/s",
+            transform=ax_dvs.transAxes,
+            ha="left",
+            va="top",
+            color=TEXT_MAIN,
+            fontsize=7.0,
+            family="monospace",
             bbox=dict(boxstyle="round,pad=0.25", facecolor="#0f172a", edgecolor=BORDER_COL, alpha=0.88),
         )
         if in_occl:
@@ -627,7 +633,7 @@ def render_occlusion_race(
         ax_race.axvline(t_axis_ms[tail_start], color=AMBER, linewidth=1.1, linestyle="--")
         ax_race.set_xlim(t_axis_ms[0] - 5.0, t_axis_ms[-1] + 5.0)
         ax_race.set_ylim(-0.55, 2.65)
-        ax_race.set_yticks([0.0, 1.0, 2.0])
+        ax_race.set_yticks([r[0] for r in rows])
         ax_race.set_yticklabels([r[2] for r in rows], fontsize=7.6, color=TEXT_MAIN, family="monospace")
         ax_race.set_xlabel("Sequence Time (ms)", color=TEXT_DIM, fontsize=7.8, family="monospace")
         hz_p = mpatches.Patch(color=RED_HAZ, label="HAZARD")
