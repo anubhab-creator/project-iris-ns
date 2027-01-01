@@ -346,11 +346,17 @@ def _should_keep_fp32(name: str) -> bool:
     )
 
 
-def save_quantized_npz(weights_fp32: dict[str, np.ndarray], path: str | Path) -> int:
-    """Save per-tensor INT8 quantized weights + float32 scales/biases/eigenvalues."""
+def save_quantized_npz(
+    weights_fp32: dict[str, np.ndarray],
+    path: str | Path,
+    p_imo_thr: float = 0.50,
+) -> int:
+    """Save per-tensor INT8 quantized weights + float32 scales/biases/eigenvalues + metadata."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, np.ndarray] = {}
+    payload: dict[str, np.ndarray] = {
+        "meta::p_imo_thr": np.array([float(p_imo_thr)], dtype=np.float32),
+    }
     for k, arr in weights_fp32.items():
         a = np.asarray(arr, dtype=np.float32)
         if _should_keep_fp32(k):
@@ -365,10 +371,11 @@ def save_quantized_npz(weights_fp32: dict[str, np.ndarray], path: str | Path) ->
     return int(out_path.stat().st_size)
 
 
-def load_quantized_npz(path: str | Path) -> dict[str, np.ndarray]:
-    """Load and dequantize an INT8 ``.npz`` checkpoint back into FP32 tensors."""
+def load_quantized_npz_with_meta(path: str | Path) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+    """Load dequantized weights plus checkpoint metadata (e.g. val-calibrated ``p_imo_thr``)."""
     data = np.load(str(path), allow_pickle=False)
     weights: dict[str, np.ndarray] = {}
+    meta: dict[str, float] = {}
     for key in data.files:
         if key.startswith("f32::"):
             weights[key[5:]] = data[key].astype(np.float32)
@@ -376,6 +383,14 @@ def load_quantized_npz(path: str | Path) -> dict[str, np.ndarray]:
             name = key[4:]
             sc = float(data[f"sc::{name}"][0])
             weights[name] = (data[key].astype(np.float32) * sc).astype(np.float32)
+        elif key.startswith("meta::"):
+            meta[key[6:]] = float(data[key][0])
+    return weights, meta
+
+
+def load_quantized_npz(path: str | Path) -> dict[str, np.ndarray]:
+    """Load and dequantize an INT8 ``.npz`` checkpoint back into FP32 tensors."""
+    weights, _meta = load_quantized_npz_with_meta(path)
     return weights
 
 
@@ -496,7 +511,8 @@ class CausalEventSsmNumpy:
         vy_comp = (out[3] * 100.0).astype(np.float32)
         horiz_edge = _sigmoid(out[4])
         vert_edge = _sigmoid(out[5])
-        div_map = (p_imo * s_hat).astype(np.float32)
+        # Hard foreground gate eliminates multiplicative p_imo * s_hat under-scaling
+        div_map = np.where(p_imo >= c.p_imo_gate, s_hat, np.float32(0.0)).astype(np.float32)
         res = {
             "raw": out,
             "logit_imo": logit_imo,

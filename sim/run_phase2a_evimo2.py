@@ -1502,7 +1502,7 @@ def _run_event_ssm_benchmark(args: argparse.Namespace, seq_dirs: list[Path]) -> 
         EventSsmConfig,
         event_ssm_budget_report,
         extract_event_ssm_observations,
-        load_quantized_npz,
+        load_quantized_npz_with_meta,
     )
 
     if not args.ssm_ckpt.exists():
@@ -1514,9 +1514,12 @@ def _run_event_ssm_benchmark(args: argparse.Namespace, seq_dirs: list[Path]) -> 
         )
         return 1
 
-    cfg = EventSsmConfig(tau_div=args.tau_div)
+    weights_ssm, meta_ssm = load_quantized_npz_with_meta(args.ssm_ckpt)
+    p_imo_thr = float(meta_ssm.get("p_imo_thr", 0.50))
+    cfg = EventSsmConfig(tau_div=args.tau_div, p_imo_gate=p_imo_thr)
+    print(f"Loaded Event-SSM ckpt {args.ssm_ckpt} (val-calibrated p_imo_thr={p_imo_thr:.2f})", flush=True)
     print(f"Event-SSM budget: {event_ssm_budget_report(cfg)}", flush=True)
-    model = CausalEventSsmNumpy(weights=load_quantized_npz(args.ssm_ckpt), cfg=cfg)
+    model = CausalEventSsmNumpy(weights=weights_ssm, cfg=cfg)
     mlp_zs, rnn_zs = train_frozen_v1_baselines()
 
     res_raw: list[Evimo2SeqResult] = []
