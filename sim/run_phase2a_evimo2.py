@@ -38,6 +38,7 @@ from sim.evimo2_loader import (
     load_evimo2_sequence,
     sample_window_gt_labels,
 )
+from sim.ego_corridor import EgoCorridorConfig, apply_ego_corridor, build_ego_corridor_lut_q8
 from sim.event_gen import pinhole_rotational_flow
 from sim.iris_types import (
     IRIS_GRID_H,
@@ -286,6 +287,8 @@ def _extract_evimo2_stage1_internal(
     use_full_sae: bool = False,
     eig_ratio_min: float = 0.0,
     use_foe_sub: bool = False,
+    use_ego_corridor: bool = False,
+    ego_cfg: EgoCorridorConfig | None = None,
 ) -> tuple[
     list[Stage1GridObs],
     np.ndarray,
@@ -331,6 +334,8 @@ def _extract_evimo2_stage1_internal(
     vy_ema_off = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
     horiz_ema = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
     vert_ema = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float64)
+    _ego_cfg = ego_cfg or EgoCorridorConfig(cx_foe=float(cx_scaled), cy_foe=float(cy_scaled))
+    _ego_lut = build_ego_corridor_lut_q8(_ego_cfg) if use_ego_corridor else None
 
     for wi, t_now in enumerate(eval_times):
         t0 = ev_idx
@@ -515,8 +520,16 @@ def _extract_evimo2_stage1_internal(
                 return pk, int(np.clip(round(1000.0 / max(pk, 1e-6)), IRIS_TTC_MIN_MS, IRIS_TTC_MAX_MS))
             return pk, IRIS_TTC_NONE
 
-        pk_on, ttc_on = _peak_and_ttc(div_ema_on)
-        pk_off, ttc_off = _peak_and_ttc(div_ema_off)
+        def _apply_ego(div_e: np.ndarray, vx_e: np.ndarray) -> np.ndarray:
+            if not use_ego_corridor:
+                return div_e
+            h_e, _ = apply_ego_corridor(div_e, vx_e, _ego_cfg, w_ego_lut_q8=_ego_lut)
+            return h_e
+
+        div_eff_on = _apply_ego(div_ema_on, vx_ema_on)
+        div_eff_off = _apply_ego(div_ema_off, vx_ema_off)
+        pk_on, ttc_on = _peak_and_ttc(div_eff_on)
+        pk_off, ttc_off = _peak_and_ttc(div_eff_off)
         peak_div_on[wi] = pk_on
         peak_div_off[wi] = pk_off
 
@@ -526,7 +539,7 @@ def _extract_evimo2_stage1_internal(
         obs_on.append(
             Stage1GridObs(
                 t_s=float(t_now),
-                div_map=div_ema_on.astype(np.float32),
+                div_map=div_eff_on.astype(np.float32),
                 vx_comp=vx_ema_on.astype(np.float32),
                 vy_comp=vy_ema_on.astype(np.float32),
                 sae_act=sae_f32,
@@ -538,7 +551,7 @@ def _extract_evimo2_stage1_internal(
         obs_off.append(
             Stage1GridObs(
                 t_s=float(t_now),
-                div_map=div_ema_off.astype(np.float32),
+                div_map=div_eff_off.astype(np.float32),
                 vx_comp=vx_ema_off.astype(np.float32),
                 vy_comp=vy_ema_off.astype(np.float32),
                 sae_act=sae_f32,
@@ -957,6 +970,8 @@ def evaluate_evimo2_sequence(
     use_full_sae: bool = False,
     eig_ratio_min: float = 0.0,
     use_foe_sub: bool = False,
+    use_ego_corridor: bool = False,
+    ego_cfg: EgoCorridorConfig | None = None,
     return_obs: bool = False,
 ) -> Evimo2SeqResult | tuple[Evimo2SeqResult, list[Stage1GridObs]]:
     """Run blind Stage 1 (IMU ON & OFF) + Stage 2/3 IRIS-NS + zero-shot baselines."""
@@ -968,6 +983,8 @@ def evaluate_evimo2_sequence(
         use_full_sae=use_full_sae,
         eig_ratio_min=eig_ratio_min,
         use_foe_sub=use_foe_sub,
+        use_ego_corridor=use_ego_corridor,
+        ego_cfg=ego_cfg,
     )
 
     t_s = np.array([o.t_s for o in obs_on], dtype=np.float64)
@@ -1313,12 +1330,16 @@ def main() -> int:
     parser.add_argument("--s4-baf-p", type=float, default=0.20)
     parser.add_argument("--eig-ratio-min", type=float, default=0.22)
     parser.add_argument("--div-quantile", type=float, default=0.95)
+    parser.add_argument("--ego-corridor", action="store_true", help="Benchmark Step 4 vs Step 4 + 256 B Ego-Corridor Gate")
     args = parser.parse_args()
 
     seq_dirs = sorted(p for p in args.evimo2_dir.rglob("*") if p.is_dir() and (p / "dataset_info.npz").exists())
     if not seq_dirs:
         print(f"ERROR: No EV-IMO2v2 sequences found under {args.evimo2_dir}", file=sys.stderr)
         return 1
+
+    if args.ego_corridor:
+        return _run_ego_corridor_evimo2_benchmark(args, seq_dirs)
 
     print("Training frozen v1.0 zero-shot baselines strictly on synthetic TRAIN_SEEDS...", flush=True)
     mlp_zs, rnn_zs = train_frozen_v1_baselines()
@@ -1488,6 +1509,87 @@ def main() -> int:
     )
     print(f"\nSaved diagnostic plot: {args.out_plot}")
     return 0 if total_stalls == 0 else 1
+
+
+def _run_ego_corridor_evimo2_benchmark(args: argparse.Namespace, seq_dirs: list[Path]) -> int:
+    """Symmetric 13-seq comparison: Step 4 (4a8491e) vs. Step 4 + 256 B Ego-Corridor Gate."""
+    from sim.ego_corridor import ego_corridor_hardware_report
+
+    print("Training frozen v1.0 zero-shot baselines strictly on synthetic TRAIN_SEEDS...", flush=True)
+    mlp_zs, rnn_zs = train_frozen_v1_baselines()
+    print(f"Ego-Corridor hardware budget: {ego_corridor_hardware_report()}", flush=True)
+
+    res_s4: list[Evimo2SeqResult] = []
+    res_ec: list[Evimo2SeqResult] = []
+    pre_list: list[int] = []
+    s4_kept_list: list[int] = []
+
+    for sdir in seq_dirs:
+        regime = sdir.parent.parent.name if sdir.parent.name in ("train", "eval") else "custom"
+        tag = f"{regime}/{sdir.parent.name}/{sdir.name}"
+        print(f"  [STEP4 / STEP4+EGO-CORRIDOR] {tag}...", flush=True)
+        seq_raw = load_evimo2_sequence(sdir, apply_baf=False, keep_gt_samples=0)
+        pre_list.append(int(seq_raw.x.size))
+
+        seq_s4 = load_evimo2_sequence(
+            sdir,
+            apply_refractory=True,
+            dt_ref_us=args.s4_dt_ref_us,
+            apply_adaptive_baf=True,
+            dt_baf_us=args.dt_baf_us,
+            baf_p_target=args.s4_baf_p,
+            keep_gt_samples=0,
+        )
+        s4_kept_list.append(int(seq_s4.x.size))
+        r4 = evaluate_evimo2_sequence(
+            seq_s4, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div,
+            div_agg_mode="quantile", div_quantile=args.div_quantile,
+            use_full_sae=True, eig_ratio_min=args.eig_ratio_min, use_foe_sub=True,
+            use_ego_corridor=False,
+        )
+        r4.regime = regime
+        res_s4.append(r4)
+
+        re = evaluate_evimo2_sequence(
+            seq_s4, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div,
+            div_agg_mode="quantile", div_quantile=args.div_quantile,
+            use_full_sae=True, eig_ratio_min=args.eig_ratio_min, use_foe_sub=True,
+            use_ego_corridor=True,
+        )
+        re.regime = regime
+        res_ec.append(re)
+
+    train_idx = [i for i, r in enumerate(res_s4) if r.split == "train" and r.regime == "imo_ll"]
+    eval_idx = [i for i, r in enumerate(res_s4) if r.split == "eval"]
+    eval_ll_idx = [i for i in eval_idx if res_s4[i].regime == "imo_ll"]
+    eval_std_idx = [i for i in eval_idx if res_s4[i].regime == "imo"]
+
+    def _kp(idxs: list[int]) -> float:
+        return 100.0 * sum(s4_kept_list[i] for i in idxs) / max(1, sum(pre_list[i] for i in idxs))
+
+    print("\n=== Symmetric 13-Seq EV-IMO2v2: Step 4 (4a8491e) vs. Step 4 + 256 B Ego-Corridor Gate ===")
+    for s_name, idxs in (
+        ("EV-IMO2 imo_ll train/ (calibration split)", train_idx),
+        ("HELD-OUT imo_ll eval/ (low-light)", eval_ll_idx),
+        ("HELD-OUT imo eval/ (standard-light)", eval_std_idx),
+        ("HELD-OUT POOLED eval/ (low + standard light)", eval_idx),
+    ):
+        if not idxs:
+            continue
+        kp = _kp(idxs)
+        print(f"\n[{s_name}]")
+        print(_pool_ablation_row("1. Step 4 (4a8491e)", [res_s4[i] for i in idxs], args.tau_div, kp))
+        print(_pool_ablation_row("2. Step 4 + Ego-Corridor", [res_ec[i] for i in idxs], args.tau_div, kp))
+        print("-" * 145)
+        for lbl, grp in (("Step 4 (4a8491e)", res_s4), ("Step 4 + Ego-Corridor", res_ec)):
+            y = np.concatenate([grp[i].gt_is_hazard[grp[i].gt_valid] for i in idxs])
+            p = np.concatenate([grp[i].iris_pred[grp[i].gt_valid] for i in idxs])
+            st = sum(grp[i].wfst_stalls for i in idxs)
+            print(_fmt_single_row(f"IRIS-NS [{lbl}]", y, p, str(st)))
+
+    tot_stalls = sum(r.wfst_stalls for r in res_s4) + sum(r.wfst_stalls for r in res_ec)
+    print(f"\nTotal WFST stalls across both pipelines x 13 sequences: {tot_stalls}")
+    return 0 if tot_stalls == 0 else 1
 
 
 if __name__ == "__main__":

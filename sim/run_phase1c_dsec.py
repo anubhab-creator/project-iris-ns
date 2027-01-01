@@ -37,6 +37,7 @@ from sim.dsec_loader import (
     load_dsec_sequence,
     write_synthetic_dsec_sequence,
 )
+from sim.ego_corridor import EgoCorridorConfig, apply_ego_corridor, build_ego_corridor_lut_q8
 from sim.event_gen import FOCAL_LENGTH_PX, pinhole_rotational_flow
 from sim.iris_types import (
     IRIS_GRID_H,
@@ -121,6 +122,8 @@ def evaluate_dsec_sequence(
     tau_div: float = 0.55,
     record_debug_maps: bool = False,
     max_flow_events_per_win: int = 1200,
+    use_ego_corridor: bool = False,
+    ego_cfg: EgoCorridorConfig | None = None,
 ) -> Phase1cResult:
     """Run blind Stage 1 -> Stage 2 (VFT) -> Stage 3 (WFST) + Pure SNN on DSEC."""
     xs = (np.arange(IRIS_GRID_W, dtype=np.float64) + 0.5) * CELL_W
@@ -151,6 +154,8 @@ def evaluate_dsec_sequence(
     vft.reset()
     wfst.reset()
     snn.reset()
+    _ego_cfg = ego_cfg or EgoCorridorConfig()
+    _ego_lut = build_ego_corridor_lut_q8(_ego_cfg) if use_ego_corridor else None
 
     div_peak = np.zeros(k, dtype=np.float64)
     wakeup = np.zeros(k, dtype=bool)
@@ -320,6 +325,8 @@ def evaluate_dsec_sequence(
         foe_bg_trace[i] = foe_bg_ema
 
         div_excess = np.maximum(0.0, div_ema - foe_bg_ema)
+        if use_ego_corridor:
+            div_excess, _c_in = apply_ego_corridor(div_excess, vx_ema, _ego_cfg, w_ego_lut_q8=_ego_lut)
 
         # Top-k coherent core cells on excess divergence (matches Phase 0 pooling)
         pos_div = div_excess[active_mask & (div_excess > 0.0)]
