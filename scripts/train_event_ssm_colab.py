@@ -332,6 +332,35 @@ def _discover_train_sequences(train_root: Path) -> list[Path]:
     return cands
 
 
+def _select_train_val_split(train_dirs: list[Path]) -> tuple[list[Path], list[Path]]:
+    """Hold out one imo/train/ and one imo_ll/train/ sequence for internal val.
+
+    Strictly operates on train/ paths (zero eval/ peeking). Prefers
+    ``scene15_dyn_test_03_000000`` (imo/train) and ``scene16_d_dyn_test_03_000000``
+    (imo_ll/train) when present, falling back to the last sorted sequence in each
+    available regime.
+    """
+    validate_evimo2_train_paths(train_dirs)
+    imo_dirs = [p for p in train_dirs if p.parent.parent.name == "imo"]
+    imo_ll_dirs = [p for p in train_dirs if p.parent.parent.name == "imo_ll"]
+
+    val_dirs: list[Path] = []
+    if imo_dirs:
+        pref_imo = [p for p in imo_dirs if p.name == "scene15_dyn_test_03_000000"]
+        val_dirs.append(pref_imo[0] if pref_imo else imo_dirs[-1])
+    if imo_ll_dirs:
+        pref_ll = [p for p in imo_ll_dirs if p.name == "scene16_d_dyn_test_03_000000"]
+        val_dirs.append(pref_ll[0] if pref_ll else imo_ll_dirs[-1])
+    if not val_dirs and train_dirs:
+        val_dirs.append(train_dirs[-1])
+
+    val_set = set(val_dirs)
+    fit_dirs = [p for p in train_dirs if p not in val_set]
+    if not fit_dirs:
+        fit_dirs = list(train_dirs)
+    return fit_dirs, val_dirs
+
+
 def _pos_bce_dice_loss(logits, targets, pos_weight: float = 12.0):
     import torch
     import torch.nn.functional as F
@@ -416,16 +445,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     import torch
     import torch.nn.functional as F
-    from sim.evimo2_loader import interpolate_gyro_to_windows, load_evimo2_sequence, sample_window_gt_labels
+    from sim.evimo2_loader import (
+        extract_imo_foreground_mask,
+        interpolate_gyro_to_windows,
+        load_evimo2_sequence,
+        sample_window_gt_labels,
+    )
 
     # Verify parity before burning GPU cycles
     verify_torch_numpy_parity(cfg)
 
     train_dirs = _discover_train_sequences(args.train_root)
-    val_dir = train_dirs[-1]
-    fit_dirs = train_dirs[:-1] if len(train_dirs) > 1 else train_dirs
-    validate_evimo2_train_paths(fit_dirs + [val_dir])
-    print(f"Train seqs ({len(fit_dirs)}): {[p.name for p in fit_dirs]} | Internal val: {val_dir.name}")
+    fit_dirs, val_dirs = _select_train_val_split(train_dirs)
+    validate_evimo2_train_paths(fit_dirs + val_dirs)
+    print(f"Train seqs ({len(fit_dirs)}): {[p.name for p in fit_dirs]} | Internal val ({len(val_dirs)}): {[p.name for p in val_dirs]}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = _build_torch_model(cfg).to(device)
@@ -438,35 +471,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         ts = np.arange(0.010, seq.duration_s + 0.005, 0.010)
         ttc_gt, dz_dt, _lab, val = sample_window_gt_labels(seq.gt, ts)
         wx, wy, wz = interpolate_gyro_to_windows(ts, seq.imu_t_s, seq.wx, seq.wy, seq.wz)
-        # Pre-extract 16x16 pixel-wise Vicon IMO masks from dataset_mask.npz (crop x in [80, 560))
+        # Pre-extract 16x16 true IMO foreground masks (excludes static room IDs & 0)
         mask_path = p / "dataset_mask.npz"
         masks_16 = None
         if mask_path.exists():
-            m_npz = np.load(str(mask_path))
             f_ids = seq.gt.frame_ids
             f_ts = seq.gt.frame_t_s
             m_list = []
-            for t_w in ts:
-                j = int(np.clip(np.searchsorted(f_ts, t_w, side="left"), 0, max(0, f_ts.size - 1)))
-                key = f"mask_{int(f_ids[j]):010d}" if f_ids.size > 0 else ""
-                if key in m_npz:
-                    raw = m_npz[key][:, 80:560] > 0  # 480x480 center-crop
-                    m16 = raw.reshape(16, 30, 16, 30).mean(axis=(1, 3)) >= 0.10
-                    m_list.append(m16.astype(np.float32))
-                else:
-                    m_list.append(np.zeros((16, 16), dtype=np.float32))
+            with np.load(str(mask_path)) as m_npz:
+                for t_w in ts:
+                    j = int(np.clip(np.searchsorted(f_ts, t_w, side="left"), 0, max(0, f_ts.size - 1)))
+                    key = f"mask_{int(f_ids[j]):010d}" if f_ids.size > 0 else ""
+                    if key in m_npz:
+                        raw = extract_imo_foreground_mask(m_npz[key], seq.imo_mask_ids)
+                        m16 = raw.reshape(16, 30, 16, 30).mean(axis=(1, 3)) >= 0.10
+                        m_list.append(m16.astype(np.float32))
+                    else:
+                        m_list.append(np.zeros((16, 16), dtype=np.float32))
             masks_16 = np.stack(m_list, axis=0)
         return seq, ts, ttc_gt, dz_dt, val, wx, wy, wz, masks_16
 
     fit_packs = [_load_pack(p) for p in fit_dirs]
-    val_pack = _load_pack(val_dir)
+    val_packs = [_load_pack(p) for p in val_dirs]
 
     # Startup supervision audit: verify positive windows & pixels are genuinely non-zero
     tot_win = tot_hz_win = 0
     tot_pix = tot_pos_pix = 0
     print("\n[Train/Val Supervision Audit — zero eval/ peeking]")
-    for tag_p, pk in [(p.name, pk) for p, pk in zip(fit_dirs, fit_packs)] + [(f"VAL:{val_dir.name}", val_pack)]:
-        _s, ts_p, ttc_p, dz_p, val_p, _wx, _wy, _wz, m16 = pk
+    for tag_p, pk in [(p.name, pk) for p, pk in zip(fit_dirs, fit_packs)] + [(f"VAL:{p.name}", pk) for p, pk in zip(val_dirs, val_packs)]:
+        seq_p, ts_p, ttc_p, dz_p, val_p, _wx, _wy, _wz, m16 = pk
         hz_w = val_p & np.isfinite(ttc_p) & (dz_p <= -0.12) & (ttc_p < 1.50)
         n_w = int(np.sum(val_p))
         n_hw = int(np.sum(hz_w))
@@ -476,7 +509,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             n_px = max(1, n_w * 256)
             n_ppx = n_hw * 64
-        print(f"  {tag_p:34s}: haz_wins={n_hw:3d}/{n_w:4d} ({100*n_hw/max(1,n_w):5.2f}%) | pos_pix={n_ppx:6d}/{n_px:7d} ({100*n_ppx/max(1,n_px):5.2f}%)")
+        print(f"  {tag_p:34s}: imo_ids={str(list(seq_p.imo_mask_ids)):14s} | haz_wins={n_hw:3d}/{n_w:4d} ({100*n_hw/max(1,n_w):5.2f}%) | pos_pix={n_ppx:6d}/{n_px:7d} ({100*n_ppx/max(1,n_px):5.2f}%)")
         if not tag_p.startswith("VAL:"):
             tot_win += n_w
             tot_hz_win += n_hw
@@ -484,8 +517,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             tot_pos_pix += n_ppx
 
     raw_pw = float(max(1, tot_pix - tot_pos_pix)) / float(max(1, tot_pos_pix))
-    pos_weight = float(np.clip(raw_pw, 8.0, 20.0))
-    print(f"  -> Computed pos_weight = {pos_weight:.2f} (raw ratio={raw_pw:.2f}, clamped [8, 20])\n", flush=True)
+    pos_weight = float(np.clip(raw_pw, 2.0, 20.0))
+    print(f"  -> Computed pos_weight = {pos_weight:.2f} (raw ratio={raw_pw:.2f}, clamped [2, 20])\n", flush=True)
 
     # Precompute hazard indices per fit sequence for 50/50 hazard-balanced sampling
     fit_haz_idxs = [
@@ -493,7 +526,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         for pk in fit_packs
     ]
 
+    best_key = (-1.0, -1.0, -float("inf"))  # (hazard_F1, AUROC, -val_loss)
     best_val = float("inf")
+    best_f1 = -1.0
+    best_auroc = -1.0
     best_thr = 0.50
     best_weights = None
     for ep in range(1, args.epochs + 1):
@@ -542,70 +578,88 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bg_m = ~fg_m
                 l_s_fg = F.smooth_l1_loss(s_hat[fg_m], tgt_s[fg_m]) if (approaching and fg_m.any()) else s_hat.new_tensor(0.0)
                 l_s_bg = torch.abs(s_hat[bg_m]).mean() if bg_m.any() else s_hat.new_tensor(0.0)
-                ep_loss = ep_loss + l_mask + 0.5 * l_s_fg + 0.1 * l_s_bg
+                l_s_nonapp_imo = torch.abs(s_hat[fg_m]).mean() if ((not approaching) and fg_m.any()) else s_hat.new_tensor(0.0)
+                ep_loss = ep_loss + l_mask + 0.5 * l_s_fg + 0.25 * l_s_bg + 0.25 * l_s_nonapp_imo
             (ep_loss / float(args.seq_len)).backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             opt.step()
             tot_loss += float(ep_loss.item()) / float(args.seq_len)
             n_steps += 1
 
-        # Full internal validation pass (never peeks at eval/)
+        # Full pooled internal validation pass across imo/train + imo_ll/train (never peeks at eval/)
         model.eval()
         with torch.no_grad():
-            seq, ts, ttc_gt, dz_dt, val, wx, wy, wz, masks_16 = val_pack
-            ev_t = seq.t_us.astype(np.float64) * 1e-6
-            f_sc = 0.5 * (seq.intrinsics.fx + seq.intrinsics.fy)
-            state = torch.zeros((1, 16, 16, cfg.ssm_n), dtype=torch.float64, device=device)
             v_loss = 0.0
-            iou_inter = 0.0
-            iou_union = 0.0
+            n_val_frames = 0
             val_scores: list[float] = []
             val_s_on_p: list[tuple[np.ndarray, np.ndarray]] = []
-            val_hz = val & np.isfinite(ttc_gt) & (dz_dt <= -0.12) & (ttc_gt < 1.50)
+            val_gt_masks: list[np.ndarray] = []
+            val_hz_parts: list[np.ndarray] = []
+            val_valid_parts: list[np.ndarray] = []
 
-            for k in range(ts.size):
-                t_now = float(ts[k])
-                i0 = int(np.searchsorted(ev_t, t_now - 0.010, side="right"))
-                i1 = int(np.searchsorted(ev_t, t_now, side="right"))
-                vox = build_causal_event_voxel(
-                    seq.x[i0:i1], seq.y[i0:i1], ev_t[i0:i1], seq.p[i0:i1],
-                    t_now_s=t_now, dt_s=0.010, wx_rad_s=float(wx[k]), wy_rad_s=float(wy[k]), wz_rad_s=float(wz[k]),
-                    f_px=f_sc, cx_cam=seq.intrinsics.cx, cy_cam=seq.intrinsics.cy,
-                )
-                out, state = model.forward_step(torch.from_numpy(vox).unsqueeze(0).to(device), state, dt_s=0.010)
-                if masks_16 is not None:
-                    tgt_imo = torch.from_numpy(masks_16[k]).unsqueeze(0).to(device)
-                else:
-                    tgt_imo = torch.zeros((1, 16, 16), device=device)
-                    if val_hz[k]:
-                        tgt_imo[:, 4:12, 4:12] = 1.0
-                v_loss += float(_pos_bce_dice_loss(out[:, 0], tgt_imo, pos_weight=pos_weight).item())
-                pm = torch.sigmoid(out[0, 0]).cpu().numpy()
-                sh = torch.clamp(F.softplus(out[0, 1]), 0.0, cfg.max_div).cpu().numpy()
-                gt_b = tgt_imo[0].cpu().numpy() > 0.5
-                pr_b = pm >= best_thr
+            for seq, ts, ttc_gt, dz_dt, val, wx, wy, wz, masks_16 in val_packs:
+                ev_t = seq.t_us.astype(np.float64) * 1e-6
+                f_sc = 0.5 * (seq.intrinsics.fx + seq.intrinsics.fy)
+                state = torch.zeros((1, 16, 16, cfg.ssm_n), dtype=torch.float64, device=device)
+                seq_hz = val & np.isfinite(ttc_gt) & (dz_dt <= -0.12) & (ttc_gt < 1.50)
+                val_hz_parts.append(seq_hz)
+                val_valid_parts.append(val)
+
+                for k in range(ts.size):
+                    t_now = float(ts[k])
+                    i0 = int(np.searchsorted(ev_t, t_now - 0.010, side="right"))
+                    i1 = int(np.searchsorted(ev_t, t_now, side="right"))
+                    vox = build_causal_event_voxel(
+                        seq.x[i0:i1], seq.y[i0:i1], ev_t[i0:i1], seq.p[i0:i1],
+                        t_now_s=t_now, dt_s=0.010, wx_rad_s=float(wx[k]), wy_rad_s=float(wy[k]), wz_rad_s=float(wz[k]),
+                        f_px=f_sc, cx_cam=seq.intrinsics.cx, cy_cam=seq.intrinsics.cy,
+                    )
+                    out, state = model.forward_step(torch.from_numpy(vox).unsqueeze(0).to(device), state, dt_s=0.010)
+                    if masks_16 is not None:
+                        tgt_imo = torch.from_numpy(masks_16[k]).unsqueeze(0).to(device)
+                    else:
+                        tgt_imo = torch.zeros((1, 16, 16), device=device)
+                        if seq_hz[k]:
+                            tgt_imo[:, 4:12, 4:12] = 1.0
+                    v_loss += float(_pos_bce_dice_loss(out[:, 0], tgt_imo, pos_weight=pos_weight).item())
+                    n_val_frames += 1
+                    pm = torch.sigmoid(out[0, 0]).cpu().numpy()
+                    sh = torch.clamp(F.softplus(out[0, 1]), 0.0, cfg.max_div).cpu().numpy()
+                    val_gt_masks.append(tgt_imo[0].cpu().numpy() > 0.5)
+                    val_scores.append(float(np.max(pm)))
+                    val_s_on_p.append((pm, sh))
+
+            val_hz = np.concatenate(val_hz_parts, axis=0) if val_hz_parts else np.zeros(0, dtype=bool)
+            val_valid = np.concatenate(val_valid_parts, axis=0) if val_valid_parts else np.zeros(0, dtype=bool)
+            v_loss /= float(max(1, n_val_frames))
+            cur_thr, cur_f1 = _calibrate_p_imo_thr(np.asarray(val_scores), val_s_on_p, val_hz, val_valid, cfg.tau_div)
+            iou_inter = 0.0
+            iou_union = 0.0
+            val_div_list: list[float] = []
+            for gt_b, (pm, sh) in zip(val_gt_masks, val_s_on_p):
+                pr_b = pm >= cur_thr
                 iou_inter += float(np.sum(gt_b & pr_b))
                 iou_union += float(np.sum(gt_b | pr_b))
-                val_scores.append(float(np.max(pm)))
-                val_s_on_p.append((pm, sh))
-
-            v_loss /= float(max(1, ts.size))
-            cur_thr, cur_f1 = _calibrate_p_imo_thr(np.asarray(val_scores), val_s_on_p, val_hz, val, cfg.tau_div)
-            val_div_p = np.array([
-                float(np.mean(np.partition(sh[pm >= cur_thr], -4)[-4:])) if np.sum(pm >= cur_thr) >= 4
-                else (float(np.max(sh[pm >= cur_thr])) if np.any(pm >= cur_thr) else 0.0)
-                for pm, sh in val_s_on_p
-            ])
-            haz_m = val & val_hz
-            safe_m = val & (~val_hz)
+                act = sh[pr_b]
+                if act.size >= 4:
+                    val_div_list.append(float(np.mean(np.partition(act, -4)[-4:])))
+                else:
+                    val_div_list.append(float(np.max(act)) if act.size > 0 else 0.0)
+            val_div_p = np.asarray(val_div_list, dtype=np.float64)
+            haz_m = val_valid & val_hz
+            safe_m = val_valid & (~val_hz)
             val_div_hz = float(np.mean(val_div_p[haz_m])) if np.any(haz_m) else 0.0
             val_div_sf = float(np.mean(val_div_p[safe_m])) if np.any(safe_m) else 0.0
-            val_auroc = _binary_auroc(val_hz[val], np.asarray(val_scores)[val])
+            val_auroc = _binary_auroc(val_hz[val_valid], np.asarray(val_scores)[val_valid])
             val_iou = iou_inter / max(1.0, iou_union)
 
-        is_best = v_loss < best_val
+        cur_key = (float(cur_f1), float(val_auroc), -float(v_loss))
+        is_best = cur_key > best_key
         if is_best:
+            best_key = cur_key
             best_val = v_loss
+            best_f1 = cur_f1
+            best_auroc = val_auroc
             best_thr = cur_thr
             best_weights = model.export_numpy_weights()
 
@@ -620,7 +674,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if best_weights is not None:
         sz = save_quantized_npz(best_weights, args.out, p_imo_thr=best_thr)
-        print(f"Exported best INT8 checkpoint to {args.out} ({sz / 1024.0:.1f} KB, best_val={best_val:.4f}, p_imo_thr={best_thr:.2f})")
+        print(
+            f"Exported best INT8 checkpoint to {args.out} "
+            f"({sz / 1024.0:.1f} KB, best_F1={best_f1:.3f}, best_AUROC={best_auroc:.3f}, "
+            f"best_val={best_val:.4f}, p_imo_thr={best_thr:.2f})"
+        )
     return 0
 
 

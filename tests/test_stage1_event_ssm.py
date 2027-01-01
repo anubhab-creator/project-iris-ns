@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from sim.evimo2_loader import extract_imo_foreground_mask
 from sim.iris_types import SceneToken
 from sim.stage1_event_ssm import (
     CausalEventSsmNumpy,
@@ -137,3 +138,52 @@ def test_event_ssm_bridge_to_frozen_vft_wfst() -> None:
         raw = tok.pack()
         assert len(raw) == 8
         assert SceneToken.unpack(raw) == tok
+
+
+def test_evimo2_imo_foreground_mask_excludes_static_room() -> None:
+    """EV-IMO2v2 static room IDs (e.g. 9000/22000/24000) must NOT be labeled as IMO."""
+    # Simulate 480x640 mask matching real EV-IMO2v2 imo_ll IDs:
+    # 0 = unmapped (~15%), 22000 = room/table (~50%), 9000 = static prop (~25%), 6000 = IMO (~3%).
+    mask_raw = np.zeros((480, 640), dtype=np.uint16)
+    mask_raw[:, 80:560] = 22000
+    mask_raw[:120, 80:560] = 9000
+    mask_raw[380:460, 80:160] = 0
+    mask_raw[200:280, 260:340] = 6000  # true IMO: 80x80 = 6400 / 230400 = 2.78%
+
+    # Naive mask > 0 erroneously captures >90% static room background
+    naive_frac = float((mask_raw[:, 80:560] > 0).mean())
+    assert naive_frac > 0.90
+
+    imo_fg = extract_imo_foreground_mask(mask_raw, imo_mask_ids=(6000,))
+    assert imo_fg.shape == (480, 480)
+    pos_frac = float(imo_fg.mean())
+    assert 0.01 <= pos_frac <= 0.20, f"Unexpected IMO foreground fraction: {pos_frac:.4f}"
+    m16 = imo_fg.reshape(16, 30, 16, 30).mean(axis=(1, 3)) >= 0.10
+    m16_frac = float(m16.mean())
+    assert 0.01 <= m16_frac <= 0.20, f"Unexpected 16x16 IMO fraction: {m16_frac:.4f}"
+
+    # Empty imo_mask_ids (static-only scene) must yield zero foreground pixels
+    assert not np.any(extract_imo_foreground_mask(mask_raw, imo_mask_ids=()))
+
+
+def test_train_val_split_includes_both_regimes_and_blocks_eval() -> None:
+    """Internal val split must hold out one imo/train and one imo_ll/train sequence."""
+    from scripts.train_event_ssm_colab import _select_train_val_split
+
+    dirs = [
+        Path("data/evimo2/left_camera/imo/train/scene13_dyn_train_00_000000"),
+        Path("data/evimo2/left_camera/imo/train/scene15_dyn_test_03_000000"),
+        Path("data/evimo2/left_camera/imo_ll/train/scene16_d_dyn_test_00_000000"),
+        Path("data/evimo2/left_camera/imo_ll/train/scene16_d_dyn_test_03_000000"),
+    ]
+    fit_dirs, val_dirs = _select_train_val_split(dirs)
+    assert [p.name for p in val_dirs] == [
+        "scene15_dyn_test_03_000000",
+        "scene16_d_dyn_test_03_000000",
+    ]
+    assert [p.name for p in fit_dirs] == [
+        "scene13_dyn_train_00_000000",
+        "scene16_d_dyn_test_00_000000",
+    ]
+    with pytest.raises(ValueError):
+        _select_train_val_split(dirs + [Path("data/evimo2/left_camera/imo/eval/scene13_dyn_test_00_000000")])

@@ -282,6 +282,28 @@ def _detect_imo_mask_ids(frames: list[dict], rel_motion_thresh_m: float = 0.08) 
     return tuple(imo_ids)
 
 
+def extract_imo_foreground_mask(
+    mask_frame: np.ndarray,
+    imo_mask_ids: tuple[int, ...],
+    x_off: int = EVIMO2_CROP_X_OFF,
+    y_off: int = EVIMO2_CROP_Y_OFF,
+    crop_size: int = EVIMO2_CROP_SIZE,
+) -> np.ndarray:
+    """Return boolean IMO foreground mask after EV-IMO2v2 center-crop.
+
+    In EV-IMO2v2 ``dataset_mask.npz``, ``0`` is unmapped/invalid and static
+    room background/props carry non-zero IDs (e.g., ``9000``, ``22000``,
+    ``24000``). Only IDs returned by ``_detect_imo_mask_ids``
+    (``seq.imo_mask_ids``) are true independently moving objects. When
+    ``imo_mask_ids`` is empty, returns all-``False`` so static scenes are
+    never mislabeled as foreground.
+    """
+    crop = mask_frame[y_off : y_off + crop_size, x_off : x_off + crop_size]
+    if not imo_mask_ids:
+        return np.zeros(crop.shape, dtype=bool)
+    return np.isin(crop, tuple(int(i) for i in imo_mask_ids))
+
+
 def compute_vicon_gt_ttc(
     frame_t_s: np.ndarray,
     frame_ids: np.ndarray,
