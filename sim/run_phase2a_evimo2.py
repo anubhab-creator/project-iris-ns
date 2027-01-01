@@ -1313,12 +1313,17 @@ def main() -> int:
     parser.add_argument("--s4-baf-p", type=float, default=0.20)
     parser.add_argument("--eig-ratio-min", type=float, default=0.22)
     parser.add_argument("--div-quantile", type=float, default=0.95)
+    parser.add_argument("--stage1-mode", choices=("default", "event_ssm"), default="default")
+    parser.add_argument("--ssm-ckpt", type=Path, default=Path("checkpoints/event_ssm_v2_int8.npz"))
     args = parser.parse_args()
 
     seq_dirs = sorted(p for p in args.evimo2_dir.rglob("*") if p.is_dir() and (p / "dataset_info.npz").exists())
     if not seq_dirs:
         print(f"ERROR: No EV-IMO2v2 sequences found under {args.evimo2_dir}", file=sys.stderr)
         return 1
+
+    if args.stage1_mode == "event_ssm":
+        return _run_event_ssm_benchmark(args, seq_dirs)
 
     print("Training frozen v1.0 zero-shot baselines strictly on synthetic TRAIN_SEEDS...", flush=True)
     mlp_zs, rnn_zs = train_frozen_v1_baselines()
@@ -1488,6 +1493,148 @@ def main() -> int:
     )
     print(f"\nSaved diagnostic plot: {args.out_plot}")
     return 0 if total_stalls == 0 else 1
+
+
+def _run_event_ssm_benchmark(args: argparse.Namespace, seq_dirs: list[Path]) -> int:
+    """Symmetric 13-seq EV-IMO2v2 hook: Raw vs Step 4 vs Event-SSM + Frozen VFT/WFST."""
+    from sim.stage1_event_ssm import (
+        CausalEventSsmNumpy,
+        EventSsmConfig,
+        event_ssm_budget_report,
+        extract_event_ssm_observations,
+        load_quantized_npz,
+    )
+
+    if not args.ssm_ckpt.exists():
+        print(
+            f"ERROR: Event-SSM checkpoint not found: {args.ssm_ckpt}\n"
+            "Train it on Colab/Kaggle T4 first:\n"
+            "  python scripts/train_event_ssm_colab.py --train-root data/evimo2/left_camera --out checkpoints/event_ssm_v2_int8.npz",
+            file=sys.stderr,
+        )
+        return 1
+
+    cfg = EventSsmConfig(tau_div=args.tau_div)
+    print(f"Event-SSM budget: {event_ssm_budget_report(cfg)}", flush=True)
+    model = CausalEventSsmNumpy(weights=load_quantized_npz(args.ssm_ckpt), cfg=cfg)
+    mlp_zs, rnn_zs = train_frozen_v1_baselines()
+
+    res_raw: list[Evimo2SeqResult] = []
+    res_s4: list[Evimo2SeqResult] = []
+    res_ssm_wfst: list[Evimo2SeqResult] = []
+    res_ssm_e2e_preds: list[np.ndarray] = []
+    pre_list: list[int] = []
+    s4_kept_list: list[int] = []
+
+    for sdir in seq_dirs:
+        regime = sdir.parent.parent.name if sdir.parent.name in ("train", "eval") else "custom"
+        tag = f"{regime}/{sdir.parent.name}/{sdir.name}"
+        print(f"  [RAW / S4 / EVENT-SSM] {tag}...", flush=True)
+        seq_raw = load_evimo2_sequence(sdir, apply_baf=False, keep_gt_samples=0)
+        pre_list.append(int(seq_raw.x.size))
+        rr = evaluate_evimo2_sequence(seq_raw, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div, div_agg_mode="topk_mean", use_full_sae=False)
+        rr.regime = regime
+        res_raw.append(rr)
+
+        seq_s4 = load_evimo2_sequence(
+            sdir, apply_refractory=True, dt_ref_us=args.s4_dt_ref_us,
+            apply_adaptive_baf=True, dt_baf_us=args.dt_baf_us, baf_p_target=args.s4_baf_p, keep_gt_samples=0,
+        )
+        s4_kept_list.append(int(seq_s4.x.size))
+        r4 = evaluate_evimo2_sequence(
+            seq_s4, mlp=mlp_zs, rnn=rnn_zs, tau_div=args.tau_div,
+            div_agg_mode="quantile", div_quantile=args.div_quantile,
+            use_full_sae=True, eig_ratio_min=args.eig_ratio_min, use_foe_sub=True,
+        )
+        r4.regime = regime
+        res_s4.append(r4)
+
+        obs_ssm, pk_ssm, gyro_ssm = extract_event_ssm_observations(seq_s4, model=model, eval_dt_s=0.010, use_imu_comp=True)
+        t_s = np.array([o.t_s for o in obs_ssm], dtype=np.float64)
+        ttc_est = np.array([o.ttc_est_ms for o in obs_ssm], dtype=np.int32)
+        ttc_gt_s, dz_dt_mps, gt_labels, gt_valid = sample_window_gt_labels(seq_s4.gt, t_s)
+        gt_is_haz = gt_labels == GT_LOOMING_HAZARD
+
+        vft = VftEncoder(VftConfig())
+        wfst = WfstParser(beam_width=4, state_ttl_ms=50, lambda_drop_q8=48)
+        vft.reset()
+        wfst.reset()
+        iris_codes = np.zeros(len(obs_ssm), dtype=np.int32)
+        iris_pred = np.zeros(len(obs_ssm), dtype=bool)
+        for i, obs in enumerate(obs_ssm):
+            vft.write_vft(obs)
+            toks = wfst.step_frame(vft.readout_symbols(), int(round(obs.t_s * 1000.0)), obs.ttc_est_ms)
+            for tok in toks:
+                if tok.predicate_id in HAZARD_PREDS:
+                    iris_pred[i] = True
+                    iris_codes[i] = 1
+                elif tok.predicate_id == int(PredicateId.OCCLUDED_BARRIER_SAFE):
+                    iris_codes[i] = 2
+                elif tok.predicate_id == int(PredicateId.BENIGN_EXPANSION):
+                    iris_codes[i] = 3
+                elif tok.predicate_id == int(PredicateId.CROSSING_FAST):
+                    iris_codes[i] = 4
+
+        e2e_pred = (pk_ssm >= args.tau_div) & (t_s >= 0.030)
+        res_ssm_e2e_preds.append(e2e_pred)
+        safe_mask = gt_valid & (~gt_is_haz)
+        bg = pk_ssm[safe_mask] if np.any(safe_mask) else pk_ssm
+        zero_m = _binary_metrics(gt_is_haz[gt_valid], np.zeros(int(np.sum(gt_valid)), dtype=bool))
+        res_ssm_wfst.append(
+            Evimo2SeqResult(
+                name=seq_s4.name, split=seq_s4.split, duration_s=seq_s4.duration_s,
+                raw_events=seq_s4.raw_event_count, kept_events=int(seq_s4.x.size),
+                hot_pixels_removed=seq_s4.hot_pixels_removed,
+                peak_gyro_deg_s=float(np.max(gyro_ssm)) if gyro_ssm.size else 0.0,
+                rms_gyro_deg_s=float(np.sqrt(np.mean(gyro_ssm * gyro_ssm))) if gyro_ssm.size else 0.0,
+                imo_mask_ids=seq_s4.imo_mask_ids, t_s=t_s, gyro_mag_deg_s=gyro_ssm,
+                div_peak_on=pk_ssm, div_peak_off=pk_ssm, ttc_est_ms_on=ttc_est, ttc_est_ms_off=ttc_est,
+                ttc_gt_s=ttc_gt_s, dz_dt_mps=dz_dt_mps, gt_valid=gt_valid, gt_is_hazard=gt_is_haz,
+                iris_codes=iris_codes, iris_pred=iris_pred,
+                mlp_pred=np.zeros(len(obs_ssm), dtype=bool), rnn_pred=np.zeros(len(obs_ssm), dtype=bool),
+                wfst_stalls=int(wfst.syntax_stalls),
+                imu_on_bg_div_mean=float(np.mean(bg)) if bg.size else 0.0,
+                imu_off_bg_div_mean=float(np.mean(bg)) if bg.size else 0.0,
+                imu_on_bg_div_p95=float(np.percentile(bg, 95)) if bg.size else 0.0,
+                imu_off_bg_div_p95=float(np.percentile(bg, 95)) if bg.size else 0.0,
+                imu_on_wakeup_duty=float(np.mean(pk_ssm >= args.tau_div)) if pk_ssm.size else 0.0,
+                imu_off_wakeup_duty=float(np.mean(pk_ssm >= args.tau_div)) if pk_ssm.size else 0.0,
+                imu_on_safe_wakeup_duty=float(np.mean(bg >= args.tau_div)) if bg.size else 0.0,
+                imu_off_safe_wakeup_duty=float(np.mean(bg >= args.tau_div)) if bg.size else 0.0,
+                ttc_mae_on_pct=_ttc_mae_pct(ttc_est, ttc_gt_s, dz_dt_mps, gt_valid),
+                ttc_mae_off_pct=_ttc_mae_pct(ttc_est, ttc_gt_s, dz_dt_mps, gt_valid),
+                n_valid=int(np.sum(gt_valid)), n_gt_haz=int(np.sum(gt_is_haz[gt_valid])),
+                n_gt_safe=int(np.sum((~gt_is_haz)[gt_valid])),
+                metrics_iris=_binary_metrics(gt_is_haz[gt_valid], iris_pred[gt_valid]),
+                metrics_mlp=zero_m, metrics_rnn=zero_m, regime=regime,
+            )
+        )
+
+    eval_idx = [i for i, r in enumerate(res_s4) if r.split == "eval"]
+    eval_ll_idx = [i for i in eval_idx if res_s4[i].regime == "imo_ll"]
+    eval_std_idx = [i for i in eval_idx if res_s4[i].regime == "imo"]
+    print("\n=== Symmetric 13-Seq EV-IMO2v2: Raw vs Step 4 vs Event-SSM v2 ===")
+    for s_name, idxs in (("HELD-OUT imo_ll eval/", eval_ll_idx), ("HELD-OUT imo eval/", eval_std_idx), ("HELD-OUT POOLED eval/", eval_idx)):
+        if not idxs:
+            continue
+        kp = 100.0 * sum(s4_kept_list[i] for i in idxs) / max(1, sum(pre_list[i] for i in idxs))
+        print(f"\n[{s_name}]")
+        print(_pool_ablation_row("1. Raw v1.0 (top-6)", [res_raw[i] for i in idxs], args.tau_div, 100.0))
+        print(_pool_ablation_row("2. Step 4 (4a8491e)", [res_s4[i] for i in idxs], args.tau_div, kp))
+        print(_pool_ablation_row("3. Event-SSM + VFT/WFST", [res_ssm_wfst[i] for i in idxs], args.tau_div, kp))
+        print("-" * 145)
+        for lbl, grp in (("Raw v1.0", res_raw), ("Step 4 (4a8491e)", res_s4), ("Event-SSM + VFT/WFST", res_ssm_wfst)):
+            y = np.concatenate([grp[i].gt_is_hazard[grp[i].gt_valid] for i in idxs])
+            p = np.concatenate([grp[i].iris_pred[grp[i].gt_valid] for i in idxs])
+            st = sum(grp[i].wfst_stalls for i in idxs)
+            print(_fmt_single_row(f"IRIS-NS [{lbl}]", y, p, str(st)))
+        y_e2e = np.concatenate([res_ssm_wfst[i].gt_is_hazard[res_ssm_wfst[i].gt_valid] for i in idxs])
+        p_e2e = np.concatenate([res_ssm_e2e_preds[i][res_ssm_wfst[i].gt_valid] for i in idxs])
+        print(_fmt_single_row("Event-SSM Head (e2e)", y_e2e, p_e2e, "n/a"))
+
+    tot_stalls = sum(r.wfst_stalls for r in res_raw) + sum(r.wfst_stalls for r in res_s4) + sum(r.wfst_stalls for r in res_ssm_wfst)
+    print(f"\nTotal WFST stalls: {tot_stalls}")
+    return 0 if tot_stalls == 0 else 1
 
 
 if __name__ == "__main__":

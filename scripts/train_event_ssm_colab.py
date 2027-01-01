@@ -1,0 +1,387 @@
+"""Project IRIS-NS v2 — PyTorch GPU Training & INT8 Export Script (Colab / Kaggle T4).
+
+Trains ``CausalEventSsmTorch`` (exact layer-for-layer mirror of pure-NumPy
+``CausalEventSsmNumpy``) strictly on EV-IMO2v2 ``train/`` splits (hard zero-leak
+assertion blocks any ``eval/`` sequence path!), using:
+  - ``FocalLoss + DiceLoss`` on pixel-wise Vicon IMO masks (``16x16``)
+  - Masked ``SmoothL1Loss`` on metric half-divergence ``s_hat = 1 / TTC``
+  - Optional random ``dt`` sampling (``5 / 10 / 20 ms``) for Experiment E2
+  - Internal validation early stopping (strictly holding out one ``train/`` clip)
+  - INT8 per-tensor export to ``checkpoints/event_ssm_v2_int8.npz``
+
+Usage (Colab / Kaggle T4):
+  python scripts/train_event_ssm_colab.py --verify-parity
+  python scripts/train_event_ssm_colab.py --train-root data/evimo2/left_camera --out checkpoints/event_ssm_v2_int8.npz
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+from typing import Sequence
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from sim.stage1_event_ssm import (
+    CausalEventSsmNumpy,
+    EventSsmConfig,
+    build_causal_event_voxel,
+    event_ssm_budget_report,
+    init_random_weights_fp32,
+    save_quantized_npz,
+    validate_evimo2_train_paths,
+)
+
+
+def _build_torch_model(cfg: EventSsmConfig):
+    """Lazily define PyTorch mirror so CI stays 100% torch-free."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class DepthwiseSepBlock(nn.Module):
+        def __init__(self, ci: int, co: int, ng: int) -> None:
+            super().__init__()
+            self.dw = nn.Conv2d(ci, ci, kernel_size=3, stride=2, padding=1, groups=ci, bias=True)
+            self.pw = nn.Conv2d(ci, co, kernel_size=1, stride=1, padding=0, bias=True)
+            self.gn = nn.GroupNorm(ng, co, eps=cfg.eps_norm)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.silu(self.gn(self.pw(self.dw(x))))
+
+    class CausalEventSsmTorch(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.s1 = DepthwiseSepBlock(cfg.in_channels, cfg.c1, cfg.gn1_groups)
+            self.s2 = DepthwiseSepBlock(cfg.c1, cfg.c2, cfg.gn2_groups)
+            self.s3 = DepthwiseSepBlock(cfg.c2, cfg.d_model, cfg.gn_d_groups)
+
+            self.mix1_c = nn.Conv2d(cfg.d_model, cfg.d_model, 3, padding=1, bias=True)
+            self.mix1_gn = nn.GroupNorm(cfg.gn_d_groups, cfg.d_model, eps=cfg.eps_norm)
+            self.mix2_c = nn.Conv2d(cfg.d_model, cfg.d_model, 3, padding=1, bias=True)
+            self.mix2_gn = nn.GroupNorm(cfg.gn_d_groups, cfg.d_model, eps=cfg.eps_norm)
+
+            self.log_neg_a = nn.Parameter(torch.linspace(np.log(2.0), np.log(120.0), cfg.ssm_n))
+            self.ssm_B = nn.Parameter(torch.randn(cfg.ssm_n, cfg.d_model) / np.sqrt(cfg.d_model))
+            self.ssm_C = nn.Parameter(torch.randn(cfg.d_model, cfg.ssm_n) / np.sqrt(cfg.ssm_n))
+            self.ssm_D = nn.Parameter(torch.ones(cfg.d_model))
+            self.ssm_ln = nn.LayerNorm(cfg.d_model, eps=cfg.eps_norm)
+            self.ssm_proj = nn.Conv2d(cfg.d_model, cfg.d_model, 1, bias=True)
+
+            self.ffn_1 = nn.Conv2d(cfg.d_model, cfg.ffn_hidden, 1, bias=True)
+            self.ffn_2 = nn.Conv2d(cfg.ffn_hidden, cfg.d_model, 1, bias=True)
+            self.ffn_ln = nn.LayerNorm(cfg.d_model, eps=cfg.eps_norm)
+
+            self.head_c1 = nn.Conv2d(cfg.d_model, cfg.d_model, 3, padding=1, bias=True)
+            self.head_gn = nn.GroupNorm(cfg.gn_d_groups, cfg.d_model, eps=cfg.eps_norm)
+            self.head_out = nn.Conv2d(cfg.d_model, 6, 1, bias=True)
+
+        def forward_step(self, voxel: torch.Tensor, state: torch.Tensor, dt_s: float):
+            """Single causal step: voxel [B, 13, 128, 128], state [B, 16, 16, N]."""
+            x = self.s3(self.s2(self.s1(voxel)))
+            x = x + F.silu(self.mix1_gn(self.mix1_c(x)))
+            x = x + F.silu(self.mix2_gn(self.mix2_c(x)))
+
+            u = x.permute(0, 2, 3, 1)  # [B, 16, 16, D]
+            a = -torch.exp(self.log_neg_a.double())
+            dt_a = float(dt_s) * a
+            a_bar = torch.exp(dt_a)
+            b_bar = (torch.expm1(dt_a) / a)[:, None] * self.ssm_B.double()
+            x_next = state.double() * a_bar + torch.matmul(u.double(), b_bar.T)
+            y_ssm = torch.matmul(x_next, self.ssm_C.double().T) + u.double() * self.ssm_D.double()
+            y_ln = self.ssm_ln(u + y_ssm.float())
+            x = y_ln.permute(0, 3, 1, 2)
+            x = x + self.ssm_proj(x)
+
+            f = self.ffn_2(F.silu(self.ffn_1(x)))
+            x = self.ffn_ln((x + f).permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            out = self.head_out(F.silu(self.head_gn(self.head_c1(x))))
+            return out, x_next
+
+        def load_numpy_weights(self, w: dict[str, np.ndarray]) -> None:
+            sd = {}
+            for i in (1, 2, 3):
+                sd[f"s{i}.dw.weight"] = torch.from_numpy(w[f"s{i}.dw.w"])
+                sd[f"s{i}.dw.bias"] = torch.from_numpy(w[f"s{i}.dw.b"])
+                sd[f"s{i}.pw.weight"] = torch.from_numpy(w[f"s{i}.pw.w"])
+                sd[f"s{i}.pw.bias"] = torch.from_numpy(w[f"s{i}.pw.b"])
+                sd[f"s{i}.gn.weight"] = torch.from_numpy(w[f"s{i}.gn.w"])
+                sd[f"s{i}.gn.bias"] = torch.from_numpy(w[f"s{i}.gn.b"])
+            for i in (1, 2):
+                sd[f"mix{i}_c.weight"] = torch.from_numpy(w[f"mix{i}.w"])
+                sd[f"mix{i}_c.bias"] = torch.from_numpy(w[f"mix{i}.b"])
+                sd[f"mix{i}_gn.weight"] = torch.from_numpy(w[f"mix{i}.gn.w"])
+                sd[f"mix{i}_gn.bias"] = torch.from_numpy(w[f"mix{i}.gn.b"])
+            sd["log_neg_a"] = torch.from_numpy(w["ssm.log_neg_a"])
+            sd["ssm_B"] = torch.from_numpy(w["ssm.B"])
+            sd["ssm_C"] = torch.from_numpy(w["ssm.C"])
+            sd["ssm_D"] = torch.from_numpy(w["ssm.D"])
+            sd["ssm_ln.weight"] = torch.from_numpy(w["ssm.ln.w"])
+            sd["ssm_ln.bias"] = torch.from_numpy(w["ssm.ln.b"])
+            sd["ssm_proj.weight"] = torch.from_numpy(w["ssm.proj.w"])
+            sd["ssm_proj.bias"] = torch.from_numpy(w["ssm.proj.b"])
+            sd["ffn_1.weight"] = torch.from_numpy(w["ffn.w1"])
+            sd["ffn_1.bias"] = torch.from_numpy(w["ffn.b1"])
+            sd["ffn_2.weight"] = torch.from_numpy(w["ffn.w2"])
+            sd["ffn_2.bias"] = torch.from_numpy(w["ffn.b2"])
+            sd["ffn_ln.weight"] = torch.from_numpy(w["ffn.ln.w"])
+            sd["ffn_ln.bias"] = torch.from_numpy(w["ffn.ln.b"])
+            sd["head_c1.weight"] = torch.from_numpy(w["head.c1.w"])
+            sd["head_c1.bias"] = torch.from_numpy(w["head.c1.b"])
+            sd["head_gn.weight"] = torch.from_numpy(w["head.gn.w"])
+            sd["head_gn.bias"] = torch.from_numpy(w["head.gn.b"])
+            sd["head_out.weight"] = torch.from_numpy(w["head.out.w"])
+            sd["head_out.bias"] = torch.from_numpy(w["head.out.b"])
+            self.load_state_dict(sd, strict=True)
+
+        def export_numpy_weights(self) -> dict[str, np.ndarray]:
+            sd = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in self.state_dict().items()}
+            w: dict[str, np.ndarray] = {}
+            for i in (1, 2, 3):
+                w[f"s{i}.dw.w"] = sd[f"s{i}.dw.weight"]
+                w[f"s{i}.dw.b"] = sd[f"s{i}.dw.bias"]
+                w[f"s{i}.pw.w"] = sd[f"s{i}.pw.weight"]
+                w[f"s{i}.pw.b"] = sd[f"s{i}.pw.bias"]
+                w[f"s{i}.gn.w"] = sd[f"s{i}.gn.weight"]
+                w[f"s{i}.gn.b"] = sd[f"s{i}.gn.bias"]
+            for i in (1, 2):
+                w[f"mix{i}.w"] = sd[f"mix{i}_c.weight"]
+                w[f"mix{i}.b"] = sd[f"mix{i}_c.bias"]
+                w[f"mix{i}.gn.w"] = sd[f"mix{i}_gn.weight"]
+                w[f"mix{i}.gn.b"] = sd[f"mix{i}_gn.bias"]
+            w["ssm.log_neg_a"] = sd["log_neg_a"]
+            w["ssm.B"] = sd["ssm_B"]
+            w["ssm.C"] = sd["ssm_C"]
+            w["ssm.D"] = sd["ssm_D"]
+            w["ssm.ln.w"] = sd["ssm_ln.weight"]
+            w["ssm.ln.b"] = sd["ssm_ln.bias"]
+            w["ssm.proj.w"] = sd["ssm_proj.weight"]
+            w["ssm.proj.b"] = sd["ssm_proj.bias"]
+            w["ffn.w1"] = sd["ffn_1.weight"]
+            w["ffn.b1"] = sd["ffn_1.bias"]
+            w["ffn.w2"] = sd["ffn_2.weight"]
+            w["ffn.b2"] = sd["ffn_2.bias"]
+            w["ffn.ln.w"] = sd["ffn_ln.weight"]
+            w["ffn.ln.b"] = sd["ffn_ln.bias"]
+            w["head.c1.w"] = sd["head_c1.weight"]
+            w["head.c1.b"] = sd["head_c1.bias"]
+            w["head.gn.w"] = sd["head_gn.weight"]
+            w["head.gn.b"] = sd["head_gn.bias"]
+            w["head.out.w"] = sd["head_out.weight"]
+            w["head.out.b"] = sd["head_out.bias"]
+            return w
+
+    return CausalEventSsmTorch()
+
+
+def verify_torch_numpy_parity(cfg: EventSsmConfig | None = None) -> float:
+    """Assert max(|torch_out - numpy_out|) < 1e-4 across 3 multi-dt steps."""
+    import torch
+
+    c = cfg or EventSsmConfig()
+    w = init_random_weights_fp32(c, seed=42)
+    np_model = CausalEventSsmNumpy(weights=w, cfg=c)
+    th_model = _build_torch_model(c)
+    th_model.load_numpy_weights(w)
+    th_model.eval()
+
+    rng = np.random.default_rng(123)
+    state_th = torch.zeros((1, 16, 16, c.ssm_n), dtype=torch.float64)
+    max_err = 0.0
+    for dt_s in (0.005, 0.010, 0.020):
+        vox = rng.normal(0.0, 0.5, size=(13, 128, 128)).astype(np.float32)
+        out_np = np_model.forward_voxel(vox, dt_s=dt_s)["raw"]
+        with torch.no_grad():
+            out_th, state_th = th_model.forward_step(torch.from_numpy(vox).unsqueeze(0), state_th, dt_s=dt_s)
+        err = float(np.max(np.abs(out_np - out_th[0].numpy())))
+        max_err = max(max_err, err)
+
+    print(f"[Parity Check] max(|torch_out - numpy_out|) = {max_err:.3e}")
+    assert max_err < 1e-4, f"PyTorch vs NumPy parity exceeded 1e-4: {max_err}"
+    return max_err
+
+
+def _discover_train_sequences(train_root: Path) -> list[Path]:
+    """Discover ONLY train/ sequences under imo/train/ + imo_ll/train/ (blocks eval/)."""
+    cands: list[Path] = []
+    for regime in ("imo", "imo_ll"):
+        sub = train_root / regime / "train"
+        if sub.exists():
+            cands.extend(sorted(p for p in sub.iterdir() if p.is_dir() and (p / "dataset_info.npz").exists()))
+    validate_evimo2_train_paths(cands)
+    if not cands:
+        raise FileNotFoundError(f"No EV-IMO2v2 train/ sequences found under {train_root}/{{imo,imo_ll}}/train/")
+    return cands
+
+
+def _focal_dice_loss(logits, targets, alpha: float = 0.75, gamma: float = 2.0):
+    import torch
+    import torch.nn.functional as F
+
+    bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    pt = torch.exp(-bce)
+    alpha_t = alpha * targets + (1.0 - alpha) * (1.0 - targets)
+    focal = (alpha_t * ((1.0 - pt) ** gamma) * bce).mean()
+
+    probs = torch.sigmoid(logits)
+    inter = (probs * targets).sum(dim=(1, 2))
+    denom = probs.sum(dim=(1, 2)) + targets.sum(dim=(1, 2)) + 1e-5
+    dice = (1.0 - (2.0 * inter + 1e-5) / denom).mean()
+    return focal + dice
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Train IRIS-NS v2 Causal Event-SSM on EV-IMO2v2 train/ splits (Colab/Kaggle T4).")
+    parser.add_argument("--train-root", type=Path, default=Path("data/evimo2/left_camera"))
+    parser.add_argument("--out", type=Path, default=Path("checkpoints/event_ssm_v2_int8.npz"))
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--seq-len", type=int, default=16)
+    parser.add_argument("--var-dt", action="store_true", help="Sample dt in {5, 10, 20} ms (Experiment E2)")
+    parser.add_argument("--verify-parity", action="store_true", help="Verify PyTorch vs NumPy parity (<1e-4) and exit")
+    args = parser.parse_args(argv)
+
+    cfg = EventSsmConfig()
+    print("Budget report:", event_ssm_budget_report(cfg))
+    if args.verify_parity:
+        verify_torch_numpy_parity(cfg)
+        return 0
+
+    import torch
+    import torch.nn.functional as F
+    from sim.evimo2_loader import interpolate_gyro_to_windows, load_evimo2_sequence, sample_window_gt_labels
+
+    # Verify parity before burning GPU cycles
+    verify_torch_numpy_parity(cfg)
+
+    train_dirs = _discover_train_sequences(args.train_root)
+    val_dir = train_dirs[-1]
+    fit_dirs = train_dirs[:-1] if len(train_dirs) > 1 else train_dirs
+    validate_evimo2_train_paths(fit_dirs + [val_dir])
+    print(f"Train seqs ({len(fit_dirs)}): {[p.name for p in fit_dirs]} | Internal val: {val_dir.name}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = _build_torch_model(cfg).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+    rng = np.random.default_rng(2027)
+
+    # Pre-load sequences once (RAM-safe for EV-IMO2v2 train/)
+    def _load_pack(p: Path):
+        seq = load_evimo2_sequence(p, apply_refractory=True, dt_ref_us=600, apply_adaptive_baf=True, dt_baf_us=5000, baf_p_target=0.20, keep_gt_samples=0)
+        ts = np.arange(0.010, seq.duration_s + 0.005, 0.010)
+        ttc_gt, dz_dt, _lab, val = sample_window_gt_labels(seq.gt, ts)
+        wx, wy, wz = interpolate_gyro_to_windows(ts, seq.imu_t_s, seq.wx, seq.wy, seq.wz)
+        # Pre-extract 16x16 pixel-wise Vicon IMO masks from dataset_mask.npz (crop x in [80, 560))
+        mask_path = p / "dataset_mask.npz"
+        masks_16 = None
+        if mask_path.exists():
+            m_npz = np.load(str(mask_path))
+            f_ids = seq.gt.frame_ids
+            f_ts = seq.gt.frame_t_s
+            m_list = []
+            for t_w in ts:
+                j = int(np.clip(np.searchsorted(f_ts, t_w, side="left"), 0, max(0, f_ts.size - 1)))
+                key = f"mask_{int(f_ids[j]):010d}" if f_ids.size > 0 else ""
+                if key in m_npz:
+                    raw = m_npz[key][:, 80:560] > 0  # 480x480 center-crop
+                    m16 = raw.reshape(16, 30, 16, 30).mean(axis=(1, 3)) >= 0.10
+                    m_list.append(m16.astype(np.float32))
+                else:
+                    m_list.append(np.zeros((16, 16), dtype=np.float32))
+            masks_16 = np.stack(m_list, axis=0)
+        return seq, ts, ttc_gt, dz_dt, val, wx, wy, wz, masks_16
+
+    fit_packs = [_load_pack(p) for p in fit_dirs]
+    val_pack = _load_pack(val_dir)
+
+    best_val = float("inf")
+    best_weights = None
+    for ep in range(1, args.epochs + 1):
+        model.train()
+        tot_loss = 0.0
+        n_steps = 0
+        for seq, ts, ttc_gt, dz_dt, val, wx, wy, wz, masks_16 in fit_packs:
+            dt_s = float(rng.choice((0.005, 0.010, 0.020))) if args.var_dt else 0.010
+            ev_t = seq.t_us.astype(np.float64) * 1e-6
+            f_sc = 0.5 * (seq.intrinsics.fx + seq.intrinsics.fy)
+            start = int(rng.integers(0, max(1, ts.size - args.seq_len)))
+            state = torch.zeros((1, 16, 16, cfg.ssm_n), dtype=torch.float64, device=device)
+            opt.zero_grad()
+            ep_loss = 0.0
+            for k in range(start, min(ts.size, start + args.seq_len)):
+                t_now = float(ts[k])
+                i0 = int(np.searchsorted(ev_t, t_now - dt_s, side="right"))
+                i1 = int(np.searchsorted(ev_t, t_now, side="right"))
+                vox = build_causal_event_voxel(
+                    seq.x[i0:i1], seq.y[i0:i1], ev_t[i0:i1], seq.p[i0:i1],
+                    t_now_s=t_now, dt_s=dt_s, wx_rad_s=float(wx[k]), wy_rad_s=float(wy[k]), wz_rad_s=float(wz[k]),
+                    f_px=f_sc, cx_cam=seq.intrinsics.cx, cy_cam=seq.intrinsics.cy,
+                )
+                out, state = model.forward_step(torch.from_numpy(vox).unsqueeze(0).to(device), state, dt_s=dt_s)
+                if masks_16 is not None:
+                    tgt_imo = torch.from_numpy(masks_16[k]).unsqueeze(0).to(device)
+                else:
+                    tgt_imo = torch.zeros((1, 16, 16), device=device)
+                    if val[k] and np.isfinite(ttc_gt[k]) and dz_dt[k] <= -0.12 and ttc_gt[k] <= 1.50:
+                        tgt_imo[:, 4:12, 4:12] = 1.0
+                tgt_s = torch.zeros((1, 16, 16), device=device)
+                if val[k] and np.isfinite(ttc_gt[k]) and dz_dt[k] <= -0.12:
+                    tgt_s = tgt_imo * float(np.clip(1.0 / max(ttc_gt[k], 0.1), 0.0, cfg.max_div))
+                l_mask = _focal_dice_loss(out[:, 0], tgt_imo)
+                s_hat = torch.clamp(F.softplus(out[:, 1]), 0.0, cfg.max_div)
+                if tgt_imo.sum() > 0 and dz_dt[k] <= -0.12:
+                    l_s = F.smooth_l1_loss(s_hat[tgt_imo > 0.5], tgt_s[tgt_imo > 0.5])
+                else:
+                    l_s = s_hat.new_tensor(0.0)
+                ep_loss = ep_loss + l_mask + 0.5 * l_s
+            (ep_loss / float(args.seq_len)).backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+            tot_loss += float(ep_loss.item()) / float(args.seq_len)
+            n_steps += 1
+
+        # Internal validation loss (never peeks at eval/)
+        model.eval()
+        with torch.no_grad():
+            seq, ts, ttc_gt, dz_dt, val, wx, wy, wz, masks_16 = val_pack
+            ev_t = seq.t_us.astype(np.float64) * 1e-6
+            f_sc = 0.5 * (seq.intrinsics.fx + seq.intrinsics.fy)
+            state = torch.zeros((1, 16, 16, cfg.ssm_n), dtype=torch.float64, device=device)
+            v_loss = 0.0
+            n_v = min(ts.size, 32)
+            for k in range(n_v):
+                t_now = float(ts[k])
+                i0 = int(np.searchsorted(ev_t, t_now - 0.010, side="right"))
+                i1 = int(np.searchsorted(ev_t, t_now, side="right"))
+                vox = build_causal_event_voxel(
+                    seq.x[i0:i1], seq.y[i0:i1], ev_t[i0:i1], seq.p[i0:i1],
+                    t_now_s=t_now, dt_s=0.010, wx_rad_s=float(wx[k]), wy_rad_s=float(wy[k]), wz_rad_s=float(wz[k]),
+                    f_px=f_sc, cx_cam=seq.intrinsics.cx, cy_cam=seq.intrinsics.cy,
+                )
+                out, state = model.forward_step(torch.from_numpy(vox).unsqueeze(0).to(device), state, dt_s=0.010)
+                if masks_16 is not None:
+                    tgt_imo = torch.from_numpy(masks_16[k]).unsqueeze(0).to(device)
+                else:
+                    tgt_imo = torch.zeros((1, 16, 16), device=device)
+                    if val[k] and np.isfinite(ttc_gt[k]) and dz_dt[k] <= -0.12 and ttc_gt[k] <= 1.50:
+                        tgt_imo[:, 4:12, 4:12] = 1.0
+                v_loss += float(_focal_dice_loss(out[:, 0], tgt_imo).item())
+            v_loss /= float(max(1, n_v))
+        print(f"Epoch {ep:02d}/{args.epochs} | train_loss={tot_loss / max(1, n_steps):.4f} | val_loss={v_loss:.4f}")
+        if v_loss < best_val:
+            best_val = v_loss
+            best_weights = model.export_numpy_weights()
+
+    if best_weights is not None:
+        sz = save_quantized_npz(best_weights, args.out)
+        print(f"Exported best INT8 checkpoint to {args.out} ({sz / 1024.0:.1f} KB, best_val={best_val:.4f})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
