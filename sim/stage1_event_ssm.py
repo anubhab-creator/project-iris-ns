@@ -210,16 +210,14 @@ def _conv2d_3x3(
                 xs = slice(dx, dx + w_out * stride, stride)
                 out += xp[:, ys, xs] * weight[:, 0, dy, dx][:, None, None]
     else:
-        # im2col GEMM for dense 3x3
-        cols = np.empty((c_in * 9, h_out * w_out), dtype=np.float32)
-        idx = 0
+        # im2col GEMM for dense 3x3 matching PyTorch (c_out, c_in, dy, dx) layout
+        cols = np.empty((c_in, 3, 3, h_out * w_out), dtype=np.float32)
         for dy in range(3):
             ys = slice(dy, dy + h_out * stride, stride)
             for dx in range(3):
                 xs = slice(dx, dx + w_out * stride, stride)
-                cols[idx : idx + c_in] = xp[:, ys, xs].reshape(c_in, -1)
-                idx += c_in
-        out = (weight.reshape(c_out, -1) @ cols).reshape(c_out, h_out, w_out)
+                cols[:, dy, dx, :] = xp[:, ys, xs].reshape(c_in, -1)
+        out = (weight.reshape(c_out, -1) @ cols.reshape(c_in * 9, -1)).reshape(c_out, h_out, w_out)
     if bias is not None:
         out = out + bias[:, None, None]
     return out.astype(np.float32)
@@ -439,23 +437,33 @@ class CausalEventSsmNumpy:
     def reset(self) -> None:
         self.state.fill(0.0)
 
-    def forward_voxel(self, voxel: np.ndarray, dt_s: float = 0.010) -> dict[str, np.ndarray]:
+    def forward_voxel(
+        self,
+        voxel: np.ndarray,
+        dt_s: float = 0.010,
+        return_stages: bool = False,
+    ) -> dict[str, np.ndarray]:
         """Run one causal step on ``voxel (13, 128, 128)`` with arbitrary ``dt_s > 0``."""
         c = self.cfg
         w = self.w
         x = np.asarray(voxel, dtype=np.float32)
+        stages: dict[str, np.ndarray] = {}
 
         # 3 depthwise-separable Conv2d stages (GroupNorm + SiLU, zero BatchNorm)
         for idx, ng in ((1, c.gn1_groups), (2, c.gn2_groups), (3, c.gn_d_groups)):
             x = _conv2d_3x3(x, w[f"s{idx}.dw.w"], w[f"s{idx}.dw.b"], stride=2, padding=1, groups=x.shape[0])
             x = _conv2d_1x1(x, w[f"s{idx}.pw.w"], w[f"s{idx}.pw.b"])
             x = _silu(_group_norm(x, w[f"s{idx}.gn.w"], w[f"s{idx}.gn.b"], ng, eps=c.eps_norm))
+            if return_stages:
+                stages[f"DSConv{idx}"] = x.copy()
 
         # 2x residual 3x3 spatial mixer at 16x16
         for idx in (1, 2):
             r = _conv2d_3x3(x, w[f"mix{idx}.w"], w[f"mix{idx}.b"], stride=1, padding=1)
             r = _silu(_group_norm(r, w[f"mix{idx}.gn.w"], w[f"mix{idx}.gn.b"], c.gn_d_groups, eps=c.eps_norm))
             x = x + r
+            if return_stages:
+                stages[f"Mixer{idx}"] = x.copy()
 
         # Continuous-time diagonal SSM per (y, x) cell
         u = np.transpose(x, (1, 2, 0))  # [16, 16, D]
@@ -463,17 +471,23 @@ class CausalEventSsmNumpy:
         y_ln = _layer_norm_last(u + y_ssm, w["ssm.ln.w"], w["ssm.ln.b"], eps=c.eps_norm)
         x = np.transpose(y_ln, (2, 0, 1))
         x = x + _conv2d_1x1(x, w["ssm.proj.w"], w["ssm.proj.b"])
+        if return_stages:
+            stages["S5"] = x.copy()
 
         # Pointwise FFN (64 -> 256 -> 64)
         f = _silu(_conv2d_1x1(x, w["ffn.w1"], w["ffn.b1"]))
         f = _conv2d_1x1(f, w["ffn.w2"], w["ffn.b2"])
         x_fn = _layer_norm_last(np.transpose(x + f, (1, 2, 0)), w["ffn.ln.w"], w["ffn.ln.b"], eps=c.eps_norm)
         x = np.transpose(x_fn, (2, 0, 1))
+        if return_stages:
+            stages["FFN"] = x.copy()
 
         # Multi-task physics head (16x16 -> 6 channels)
         h = _conv2d_3x3(x, w["head.c1.w"], w["head.c1.b"], stride=1, padding=1)
         h = _silu(_group_norm(h, w["head.gn.w"], w["head.gn.b"], c.gn_d_groups, eps=c.eps_norm))
         out = _conv2d_1x1(h, w["head.out.w"], w["head.out.b"])  # [6, 16, 16]
+        if return_stages:
+            stages["Head"] = out.copy()
 
         logit_imo = out[0]
         p_imo = _sigmoid(logit_imo)
@@ -483,7 +497,7 @@ class CausalEventSsmNumpy:
         horiz_edge = _sigmoid(out[4])
         vert_edge = _sigmoid(out[5])
         div_map = (p_imo * s_hat).astype(np.float32)
-        return {
+        res = {
             "raw": out,
             "logit_imo": logit_imo,
             "p_imo": p_imo,
@@ -494,6 +508,9 @@ class CausalEventSsmNumpy:
             "horiz_edge": horiz_edge,
             "vert_edge": vert_edge,
         }
+        if return_stages:
+            res["_stages"] = stages  # type: ignore[assignment]
+        return res
 
     def step_to_obs(
         self,

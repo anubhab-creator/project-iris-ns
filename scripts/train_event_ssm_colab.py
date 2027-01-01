@@ -81,11 +81,25 @@ def _build_torch_model(cfg: EventSsmConfig):
             self.head_gn = nn.GroupNorm(cfg.gn_d_groups, cfg.d_model, eps=cfg.eps_norm)
             self.head_out = nn.Conv2d(cfg.d_model, 6, 1, bias=True)
 
-        def forward_step(self, voxel: torch.Tensor, state: torch.Tensor, dt_s: float):
+        def forward_step(self, voxel: torch.Tensor, state: torch.Tensor, dt_s: float, return_stages: bool = False):
             """Single causal step: voxel [B, 13, 128, 128], state [B, 16, 16, N]."""
-            x = self.s3(self.s2(self.s1(voxel)))
+            stages = {}
+            x = self.s1(voxel)
+            if return_stages:
+                stages["DSConv1"] = x
+            x = self.s2(x)
+            if return_stages:
+                stages["DSConv2"] = x
+            x = self.s3(x)
+            if return_stages:
+                stages["DSConv3"] = x
+
             x = x + F.silu(self.mix1_gn(self.mix1_c(x)))
+            if return_stages:
+                stages["Mixer1"] = x
             x = x + F.silu(self.mix2_gn(self.mix2_c(x)))
+            if return_stages:
+                stages["Mixer2"] = x
 
             u = x.permute(0, 2, 3, 1)  # [B, 16, 16, D]
             a = -torch.exp(self.log_neg_a.double())
@@ -97,10 +111,18 @@ def _build_torch_model(cfg: EventSsmConfig):
             y_ln = self.ssm_ln(u + y_ssm.float())
             x = y_ln.permute(0, 3, 1, 2)
             x = x + self.ssm_proj(x)
+            if return_stages:
+                stages["S5"] = x
 
             f = self.ffn_2(F.silu(self.ffn_1(x)))
             x = self.ffn_ln((x + f).permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            if return_stages:
+                stages["FFN"] = x
+
             out = self.head_out(F.silu(self.head_gn(self.head_c1(x))))
+            if return_stages:
+                stages["Head"] = out
+                return out, x_next, stages
             return out, x_next
 
         def load_numpy_weights(self, w: dict[str, np.ndarray]) -> None:
@@ -180,8 +202,9 @@ def _build_torch_model(cfg: EventSsmConfig):
 
 
 def verify_torch_numpy_parity(cfg: EventSsmConfig | None = None) -> float:
-    """Assert max(|torch_out - numpy_out|) < 1e-4 across 3 multi-dt steps."""
+    """Assert per-stage & physics-head max(|torch - numpy|) < 1e-4 across multi-dt steps."""
     import torch
+    import torch.nn.functional as F
 
     c = cfg or EventSsmConfig()
     w = init_random_weights_fp32(c, seed=42)
@@ -190,20 +213,109 @@ def verify_torch_numpy_parity(cfg: EventSsmConfig | None = None) -> float:
     th_model.load_numpy_weights(w)
     th_model.eval()
 
+    stage_names = ("DSConv1", "DSConv2", "DSConv3", "Mixer1", "Mixer2", "S5", "FFN", "Head")
+    head_names = ("p_imo", "s_hat", "vx_comp", "vy_comp", "horiz_edge", "vert_edge", "div_map")
+    stage_max = {k: 0.0 for k in stage_names}
+    head_max = {k: 0.0 for k in head_names}
+
     rng = np.random.default_rng(123)
     state_th = torch.zeros((1, 16, 16, c.ssm_n), dtype=torch.float64)
-    max_err = 0.0
+    overall_max = 0.0
     for dt_s in (0.005, 0.010, 0.020):
         vox = rng.normal(0.0, 0.5, size=(13, 128, 128)).astype(np.float32)
-        out_np = np_model.forward_voxel(vox, dt_s=dt_s)["raw"]
+        np_res = np_model.forward_voxel(vox, dt_s=dt_s, return_stages=True)
         with torch.no_grad():
-            out_th, state_th = th_model.forward_step(torch.from_numpy(vox).unsqueeze(0), state_th, dt_s=dt_s)
-        err = float(np.max(np.abs(out_np - out_th[0].numpy())))
-        max_err = max(max_err, err)
+            out_th, state_th, th_st = th_model.forward_step(
+                torch.from_numpy(vox).unsqueeze(0), state_th, dt_s=dt_s, return_stages=True
+            )
+            p_imo_t = torch.sigmoid(out_th[0, 0]).numpy()
+            s_hat_t = torch.clamp(F.softplus(out_th[0, 1]), 0.0, c.max_div).numpy()
+            th_heads = {
+                "p_imo": p_imo_t,
+                "s_hat": s_hat_t,
+                "vx_comp": (out_th[0, 2] * 100.0).numpy(),
+                "vy_comp": (out_th[0, 3] * 100.0).numpy(),
+                "horiz_edge": torch.sigmoid(out_th[0, 4]).numpy(),
+                "vert_edge": torch.sigmoid(out_th[0, 5]).numpy(),
+                "div_map": p_imo_t * s_hat_t,
+            }
 
-    print(f"[Parity Check] max(|torch_out - numpy_out|) = {max_err:.3e}")
-    assert max_err < 1e-4, f"PyTorch vs NumPy parity exceeded 1e-4: {max_err}"
-    return max_err
+        np_st = np_res["_stages"]
+        for sn in stage_names:
+            err = float(np.max(np.abs(np_st[sn] - th_st[sn][0].numpy())))
+            stage_max[sn] = max(stage_max[sn], err)
+            overall_max = max(overall_max, err)
+        for hn in head_names:
+            err = float(np.max(np.abs(np_res[hn] - th_heads[hn])))
+            head_max[hn] = max(head_max[hn], err)
+            overall_max = max(overall_max, err)
+
+    print("[Per-Stage Parity Check — FP32 unquantized weights]")
+    for sn in stage_names:
+        print(f"  {sn:10s}: max_abs_err = {stage_max[sn]:.3e}")
+        assert stage_max[sn] < 1e-4, f"Stage {sn} parity exceeded 1e-4: {stage_max[sn]:.3e}"
+    print("[Physics Head Parity Check]")
+    for hn in head_names:
+        print(f"  {hn:10s}: max_abs_err = {head_max[hn]:.3e}")
+        assert head_max[hn] < 1e-4, f"Head {hn} parity exceeded 1e-4: {head_max[hn]:.3e}"
+    print(f"[Parity Check PASS] overall max(|torch - numpy|) = {overall_max:.3e}")
+    return overall_max
+
+
+EVIMO2_ARCHIVES = {
+    "imo_ll": "https://obj.umiacs.umd.edu/evimo2v2npz/npz_left_camera_imo_ll.tar.gz",
+    "imo": "https://obj.umiacs.umd.edu/evimo2v2npz/npz_left_camera_imo.tar.gz",
+}
+
+
+def download_evimo2_left_camera(out_root: Path, include_eval: bool = False) -> None:
+    """Stream EV-IMO2v2 left_camera NPZ archives from obj.umiacs.umd.edu cleanly.
+
+    By default extracts ONLY ``train/`` sequences (never writes ``eval/`` files to
+    disk during training). Pass ``include_eval=True`` to also extract ``eval/``.
+    """
+    import tarfile
+    import urllib.request
+
+    out_root.mkdir(parents=True, exist_ok=True)
+    for regime, url in EVIMO2_ARCHIVES.items():
+        regime_dir = out_root / regime
+        has_train = (regime_dir / "train").exists() and any((regime_dir / "train").rglob("dataset_info.npz"))
+        has_eval = (regime_dir / "eval").exists() and any((regime_dir / "eval").rglob("dataset_info.npz"))
+        if has_train and (not include_eval or has_eval):
+            print(f"[download-evimo2] {regime} already present under {regime_dir}; skipping.")
+            continue
+
+        print(f"[download-evimo2] Streaming {url} (include_eval={include_eval})...", flush=True)
+        n_extracted = 0
+        req = urllib.request.Request(url, headers={"User-Agent": "IRIS-NS-Downloader/2.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            with tarfile.open(fileobj=resp, mode="r|gz") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    rel = member.name.replace("\\", "/").lstrip("./")
+                    # Strip optional leading left_camera/ prefix so layout is <out_root>/<regime>/{train,eval}/<seq>/
+                    if rel.startswith("left_camera/"):
+                        rel = rel[len("left_camera/") :]
+                    parts = rel.split("/")
+                    if "eval" in parts and not include_eval:
+                        continue
+                    if "train" not in parts and "eval" not in parts:
+                        continue
+                    dest = out_root / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    with src, dest.open("wb") as dst:
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                    n_extracted += 1
+        print(f"[download-evimo2] Extracted {n_extracted} files for {regime} -> {regime_dir}", flush=True)
 
 
 def _discover_train_sequences(train_root: Path) -> list[Path]:
@@ -237,7 +349,9 @@ def _focal_dice_loss(logits, targets, alpha: float = 0.75, gamma: float = 2.0):
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train IRIS-NS v2 Causal Event-SSM on EV-IMO2v2 train/ splits (Colab/Kaggle T4).")
-    parser.add_argument("--train-root", type=Path, default=Path("data/evimo2/left_camera"))
+    parser.add_argument("--train-root", "--data-dir", dest="train_root", type=Path, default=Path("data/evimo2/left_camera"))
+    parser.add_argument("--download-evimo2", action="store_true", help="Stream EV-IMO2v2 left_camera NPZ archives from obj.umiacs.umd.edu")
+    parser.add_argument("--include-eval", action="store_true", help="Also extract eval/ splits when using --download-evimo2")
     parser.add_argument("--out", type=Path, default=Path("checkpoints/event_ssm_v2_int8.npz"))
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--lr", type=float, default=1.5e-3)
@@ -248,6 +362,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cfg = EventSsmConfig()
     print("Budget report:", event_ssm_budget_report(cfg))
+    if args.download_evimo2:
+        download_evimo2_left_camera(args.train_root, include_eval=args.include_eval)
     if args.verify_parity:
         verify_torch_numpy_parity(cfg)
         return 0
