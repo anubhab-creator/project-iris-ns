@@ -1501,8 +1501,10 @@ def _eval_obs_with_frozen_iris(
     gyro_deg: np.ndarray,
     tau_div: float,
     regime: str,
+    mlp: CompactMlpBaseline | None = None,
+    rnn: CompactElmanRnnBaseline | None = None,
 ) -> Evimo2SeqResult:
-    """Feed precomputed Stage1GridObs into untouched frozen VftEncoder + WfstParser."""
+    """Feed Stage1GridObs into untouched frozen VftEncoder+WfstParser + ZS MLP/RNN."""
     t_s = np.array([o.t_s for o in obs_on], dtype=np.float64)
     ttc_est_on = np.array([o.ttc_est_ms for o in obs_on], dtype=np.int32)
     ttc_gt_s, dz_dt_mps, gt_labels, gt_valid = sample_window_gt_labels(seq.gt, t_s)
@@ -1516,6 +1518,9 @@ def _eval_obs_with_frozen_iris(
     n_w = len(obs_on)
     iris_codes = np.zeros(n_w, dtype=np.int32)
     iris_pred = np.zeros(n_w, dtype=bool)
+    mlp_pred = np.zeros(n_w, dtype=bool)
+    rnn_pred = np.zeros(n_w, dtype=bool)
+    h_rnn = np.zeros(rnn.hidden_dim, dtype=np.float64) if rnn is not None else None
     for i, obs in enumerate(obs_on):
         t_ms = int(round(obs.t_s * 1000.0))
         vft.write_vft(obs)
@@ -1536,10 +1541,23 @@ def _eval_obs_with_frozen_iris(
         iris_codes[i] = code
         iris_pred[i] = hz
 
+        if mlp is not None or rnn is not None:
+            feat = extract_snn_features(obs)
+            if mlp is not None:
+                xn_m = (feat - mlp.feat_mean) / mlp.feat_std
+                _, _, p_m = mlp._forward(xn_m.reshape(1, -1))
+                mlp_pred[i] = float(p_m[0, 0]) >= 0.50
+            if rnn is not None and h_rnn is not None:
+                xn_r = (feat - rnn.feat_mean) / rnn.feat_std
+                h_rnn = np.tanh(xn_r @ rnn.w_xh + h_rnn @ rnn.w_hh + rnn.b_h)
+                z_r = float(np.clip((h_rnn @ rnn.w_hy + rnn.b_y)[0], -20.0, 20.0))
+                rnn_pred[i] = (1.0 / (1.0 + np.exp(-z_r))) >= 0.50
+
     safe_mask = gt_valid & (~gt_is_haz)
     bg_on = div_on[safe_mask] if np.any(safe_mask) else div_on
     m_iris = _binary_metrics(gt_is_haz[gt_valid], iris_pred[gt_valid])
-    zero_m = _binary_metrics(gt_is_haz[gt_valid], np.zeros(int(np.sum(gt_valid)), dtype=bool))
+    m_mlp = _binary_metrics(gt_is_haz[gt_valid], mlp_pred[gt_valid])
+    m_rnn = _binary_metrics(gt_is_haz[gt_valid], rnn_pred[gt_valid])
     return Evimo2SeqResult(
         name=seq.name,
         split=seq.split,
@@ -1562,8 +1580,8 @@ def _eval_obs_with_frozen_iris(
         gt_is_hazard=gt_is_haz,
         iris_codes=iris_codes,
         iris_pred=iris_pred,
-        mlp_pred=np.zeros(n_w, dtype=bool),
-        rnn_pred=np.zeros(n_w, dtype=bool),
+        mlp_pred=mlp_pred,
+        rnn_pred=rnn_pred,
         wfst_stalls=int(wfst.syntax_stalls),
         imu_on_bg_div_mean=float(np.mean(bg_on)) if bg_on.size else 0.0,
         imu_off_bg_div_mean=float(np.mean(bg_on)) if bg_on.size else 0.0,
@@ -1579,8 +1597,8 @@ def _eval_obs_with_frozen_iris(
         n_gt_haz=int(np.sum(gt_is_haz[gt_valid])),
         n_gt_safe=int(np.sum((~gt_is_haz)[gt_valid])),
         metrics_iris=m_iris,
-        metrics_mlp=zero_m,
-        metrics_rnn=zero_m,
+        metrics_mlp=m_mlp,
+        metrics_rnn=m_rnn,
         regime=regime,
     )
 
@@ -1598,6 +1616,7 @@ def _run_cluster_ttc_benchmark(args: argparse.Namespace, seq_dirs: list[Path]) -
     res_raw: list[Evimo2SeqResult] = []
     res_s4: list[Evimo2SeqResult] = []
     res_ct: list[Evimo2SeqResult] = []
+    obs_ct_by_idx: list[list[Stage1GridObs]] = []
     pre_list: list[int] = []
     s4_kept_list: list[int] = []
 
@@ -1630,16 +1649,47 @@ def _run_cluster_ttc_benchmark(args: argparse.Namespace, seq_dirs: list[Path]) -
         res_s4.append(r4)
 
         obs_ct, pk_ct, gyro_ct = extract_cluster_ttc_observations(seq_s4, cfg=cfg_ct, use_imu_comp=True)
-        rc = _eval_obs_with_frozen_iris(seq_s4, obs_ct, pk_ct, gyro_ct, tau_div=args.tau_div, regime=regime)
+        rc = _eval_obs_with_frozen_iris(
+            seq_s4, obs_ct, pk_ct, gyro_ct, tau_div=args.tau_div, regime=regime, mlp=mlp_zs, rnn=rnn_zs
+        )
         res_ct.append(rc)
+        obs_ct_by_idx.append(obs_ct)
 
     train_idx = [i for i, r in enumerate(res_s4) if r.split == "train" and r.regime == "imo_ll"]
     eval_idx = [i for i, r in enumerate(res_s4) if r.split == "eval"]
     eval_ll_idx = [i for i in eval_idx if res_s4[i].regime == "imo_ll"]
     eval_std_idx = [i for i in eval_idx if res_s4[i].regime == "imo"]
 
+    # Regularized 5-seed fine-tuning strictly on imo_ll/train/ Cluster-TTC stream (val=train/03)
+    ft_seeds = (2028, 2029, 2030, 2031, 2032)
+    train_items_ct = [
+        (obs_ct_by_idx[i], res_ct[i].gt_is_hazard, res_ct[i].gt_valid)
+        for i in train_idx
+    ]
+    ft_mlp_ct_all: list[list[np.ndarray]] = []
+    ft_rnn_ct_all: list[list[np.ndarray]] = []
+    mlp_eps: list[int] = []
+    rnn_eps: list[int] = []
+    if train_items_ct:
+        val_local = len(train_items_ct) - 1
+        val_name = res_ct[train_idx[val_local]].name
+        print(f"\nTraining regularized FT MLP & RNN strictly on imo_ll/train/ Cluster-TTC stream (val={val_name}, 5 seeds {ft_seeds})...", flush=True)
+        for sd in ft_seeds:
+            fm, em = fit_evimo2_weighted_mlp(train_items_ct, seed=sd, val_idx=val_local)
+            fr, er = fit_evimo2_weighted_rnn(train_items_ct, seed=sd, val_idx=val_local)
+            mlp_eps.append(em)
+            rnn_eps.append(er)
+            ft_mlp_ct_all.append([stream_mlp_probs(fm, obs_ct_by_idx[i]) >= 0.50 for i in range(len(res_ct))])
+            ft_rnn_ct_all.append([stream_rnn_probs(fr, obs_ct_by_idx[i]) >= 0.50 for i in range(len(res_ct))])
+        print(f"  Early-stop best epochs | FT MLP: {mlp_eps} | FT RNN: {rnn_eps}", flush=True)
+
     def _kp(idxs: list[int]) -> float:
         return 100.0 * sum(s4_kept_list[i] for i in idxs) / max(1, sum(pre_list[i] for i in idxs))
+
+    def _eval_preds_ct(models_pr: list[list[np.ndarray]], idxs: list[int]) -> list[np.ndarray]:
+        if not idxs:
+            return []
+        return [np.concatenate([pr_s[i][res_ct[i].gt_valid] for i in idxs]) for pr_s in models_pr]
 
     print("\n=== Symmetric 13-Seq EV-IMO2v2 Comparison: Raw v1.0 vs Step 4 (4a8491e) vs Cluster-TTC (exp) ===")
     for s_name, idxs in (
@@ -1656,11 +1706,19 @@ def _run_cluster_ttc_benchmark(args: argparse.Namespace, seq_dirs: list[Path]) -
         print(_pool_ablation_row("2. Step 4 (4a8491e)", [res_s4[i] for i in idxs], args.tau_div, kp))
         print(_pool_ablation_row("3. Cluster-TTC (exp)", [res_ct[i] for i in idxs], args.tau_div, kp))
         print("-" * 145)
-        for lbl, grp in (("Raw v1.0", res_raw), ("Step 4 (4a8491e)", res_s4), ("Cluster-TTC (exp)", res_ct)):
-            y = np.concatenate([grp[i].gt_is_hazard[grp[i].gt_valid] for i in idxs])
-            p = np.concatenate([grp[i].iris_pred[grp[i].gt_valid] for i in idxs])
-            st = sum(grp[i].wfst_stalls for i in idxs)
-            print(_fmt_single_row(f"IRIS-NS [{lbl}]", y, p, str(st)))
+        y_raw = np.concatenate([res_raw[i].gt_is_hazard[res_raw[i].gt_valid] for i in idxs])
+        y_s4 = np.concatenate([res_s4[i].gt_is_hazard[res_s4[i].gt_valid] for i in idxs])
+        y_ct = np.concatenate([res_ct[i].gt_is_hazard[res_ct[i].gt_valid] for i in idxs])
+        print(_fmt_single_row("IRIS-NS [Raw v1.0]", y_raw, np.concatenate([res_raw[i].iris_pred[res_raw[i].gt_valid] for i in idxs]), str(sum(res_raw[i].wfst_stalls for i in idxs))))
+        print(_fmt_single_row("IRIS-NS [Step 4 (4a8491e)]", y_s4, np.concatenate([res_s4[i].iris_pred[res_s4[i].gt_valid] for i in idxs]), str(sum(res_s4[i].wfst_stalls for i in idxs))))
+        print("-" * 145)
+        print(_fmt_single_row(f"ZS 2L MLP ({mlp_zs.memory_bytes_int8}B) [Cluster-TTC]", y_ct, np.concatenate([res_ct[i].mlp_pred[res_ct[i].gt_valid] for i in idxs]), "n/a"))
+        print(_fmt_single_row(f"ZS Elman RNN ({rnn_zs.memory_bytes_int8}B) [Cluster-TTC]", y_ct, np.concatenate([res_ct[i].rnn_pred[res_ct[i].gt_valid] for i in idxs]), "n/a"))
+        if ft_mlp_ct_all:
+            print(_fmt_seed_row(f"Reg. FT 2L MLP ({mlp_zs.memory_bytes_int8}B, 5-seed) [CT]", y_ct, _eval_preds_ct(ft_mlp_ct_all, idxs)))
+        if ft_rnn_ct_all:
+            print(_fmt_seed_row(f"Reg. FT Elman RNN ({rnn_zs.memory_bytes_int8}B, 5-seed) [CT]", y_ct, _eval_preds_ct(ft_rnn_ct_all, idxs)))
+        print(_fmt_single_row("IRIS-NS [Cluster-TTC (exp)]", y_ct, np.concatenate([res_ct[i].iris_pred[res_ct[i].gt_valid] for i in idxs]), str(sum(res_ct[i].wfst_stalls for i in idxs))))
 
     tot_stalls = sum(r.wfst_stalls for r in res_raw) + sum(r.wfst_stalls for r in res_s4) + sum(r.wfst_stalls for r in res_ct)
     print(f"\nTotal WFST stalls across all 3 pipelines x 13 sequences: {tot_stalls}")

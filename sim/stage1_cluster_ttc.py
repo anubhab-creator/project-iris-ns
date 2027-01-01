@@ -64,16 +64,16 @@ class ClusterTtcConfig:
     min_cell_events: float = 4.0      # Floor density after bg subtraction (calibrated on imo_ll/train)
     min_blob_cells: int = 3           # Minimum connected 32x32 cells per blob
     min_blob_events: int = 12         # Minimum warped events inside a blob
-    r_blob_min: float = 0.22          # Min lambda_min / lambda_max (calibrated on imo_ll/train)
+    r_blob_min: float = 0.18          # Min lambda_min / lambda_max (calibrated on imo_ll/train)
     max_match_dist_px: float = 38.0   # Greedy nearest-centroid gate (px)
     max_tracks: int = MAX_TRACKS
     min_track_age: int = 3            # >= 3 frames (30 ms) before emitting TTC
     max_missed: int = 1               # Drop track after >1 missed frame
     r_min_px: float = 6.0             # Minimum radius denominator (px)
     centroid_alpha: float = 0.50      # Causal EMA gain for centroid
-    radius_alpha: float = 0.45        # Causal EMA gain for RMS radius
-    s_alpha: float = 0.40             # Causal EMA gain for scale-expansion rate s_k
-    slope_window: int = 6             # Causal past-frame OLS window for d(log R)/dt
+    radius_alpha: float = 0.80        # Light causal EMA gain for RMS radius (low phase lag)
+    s_alpha: float = 0.75             # Light causal EMA gain for scale-expansion rate s_k
+    slope_window: int = 4             # Causal 4-frame (40 ms) OLS window for d(log R)/dt
     max_cell_jump_frac: float = 0.65  # Reject merge/split radius spikes when area jumps
     tau_div: float = 0.65             # Minimum half-divergence s_k (1/s) for wakeup
     apply_prefilter: bool = False     # Optional Ref + AdapBAF inside standalone call
@@ -113,46 +113,43 @@ class _TrackSlot:
     y0: float
     y1: float
     n_cells: int = 0
+    vx_ema: float = 0.0
+    vy_ema: float = 0.0
     t_hist: list[float] = field(default_factory=list)
     log_r_hist: list[float] = field(default_factory=list)
 
 
 def hardware_budget_report(cfg: ClusterTtcConfig | None = None) -> dict[str, int | float | str]:
-    """Compute honest RAM bytes and estimated integer ops/frame for Stage-1 Cluster-TTC."""
+    """Compute honest streaming RAM bytes and estimated ops/frame for Stage-1 Cluster-TTC."""
     c = cfg or ClusterTtcConfig()
     # 32x32 uint16 density grid (2,048 B) + 32x32 uint16 CCL label map (2,048 B)
     density_bytes = GRID_C * GRID_C * 2
     label_bytes = GRID_C * GRID_C * 2
     # Fixed BFS queue: worst-case 1,024 packed (y, x) uint16 coordinates = 2,048 B
     bfs_queue_bytes = GRID_C * GRID_C * 2
-    # Per-cell moment accumulators (count, sx, sy, sxx, syy, sxy) can stream in 32x32 int32 -> 24 KB,
-    # OR accumulate only on active blob cells (<= 64 cells * 24 B = 1,536 B).
-    # Report compact fixed-blob-scratch design (plus raw event window buffer worst-case note).
-    track_struct_bytes = 24 + c.slope_window * 8  # + ring buffer (t, log_R) * slope_window (Q16/f32)
+    # Streaming per-cell moment table: 32x32 x 6 int32 (cnt, sx, sy, sxx, syy, sxy) = 24,576 B
+    moment_table_bytes = GRID_C * GRID_C * 24
+    # Alternative 2,500-event warped buffer (if replaying raw events instead of moments): 10,000 B
+    alt_warped_ev_buf_bytes = 2500 * 4
+    track_struct_bytes = 32 + c.slope_window * 8  # cx,cy,vx,vy,r,s,bbox,id,age + (t,log_R) ring
     tracks_bytes = c.max_tracks * track_struct_bytes
-    blob_scratch_bytes = 64 * 24
-    total_state_bytes = density_bytes + label_bytes + bfs_queue_bytes + blob_scratch_bytes + tracks_bytes
+    total_state_bytes = density_bytes + label_bytes + bfs_queue_bytes + moment_table_bytes + tracks_bytes
     # Ops estimate per 10 ms frame (~2,500 warped events in bright scenes):
-    # warp (~12 ops/ev) + bin (2 ops/ev) + CCL (~10 ops/cell) + cov/track (~1,200 ops)
-    est_ops_per_frame = 2500 * 14 + GRID_C * GRID_C * 10 + 1200
-    # iCE40 UP5K has 30 x 4 Kbit EBRs = 15,360 B total (Stage 3 already uses 4 EBRs -> 13,312 B free;
+    est_ops_per_frame = 2500 * 14 + GRID_C * GRID_C * 12 + 1200
+    # iCE40 UP5K has 30 x 4 Kbit EBRs = 15,360 B total (Stage 3 uses 4 EBRs -> 13,312 B free;
     # co-residing Stage 2 VFT 8,192 B leaves only 5,120 B free EBR).
     up5k_free_ebr_bytes = 26 * 512
     up5k_free_after_s2_s3 = up5k_free_ebr_bytes - 8192
-    if total_state_bytes <= up5k_free_after_s2_s3:
-        fit_note = "Fits on UP5K EBR alongside Stage-2 VFT + Stage-3 WFST"
-    elif total_state_bytes <= up5k_free_ebr_bytes:
-        fit_note = (
-            "Fits in UP5K EBR with Stage-3 ONLY (no room for co-resident 8 KB VFT); "
-            "full Stage 1+2+3 needs companion MCU (RP2040/ESP32, <8 KB RAM) or larger FPGA"
-        )
-    else:
-        fit_note = "Requires companion MCU (e.g. RP2040/ESP32) or larger FPGA"
+    fit_note = (
+        "Exceeds iCE40 UP5K EBR (total 15,360 B); requires companion MCU "
+        "(e.g. RP2040/ESP32, ~32 KB RAM) or larger FPGA alongside UP5K Stage 3."
+    )
     return {
         "grid_density_bytes": density_bytes,
         "ccl_label_bytes": label_bytes,
         "bfs_queue_bytes": bfs_queue_bytes,
-        "blob_scratch_bytes": blob_scratch_bytes,
+        "moment_table_bytes": moment_table_bytes,
+        "alt_warped_ev_buf_bytes": alt_warped_ev_buf_bytes,
         "tracks_bytes": tracks_bytes,
         "max_tracks": c.max_tracks,
         "track_struct_bytes": track_struct_bytes,
@@ -165,26 +162,54 @@ def hardware_budget_report(cfg: ClusterTtcConfig | None = None) -> dict[str, int
     }
 
 
-def _extract_blobs_32(
+def _compute_density_edges_16(density32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute causal finite-difference horiz/vert edge anisotropy [0, 1] pooled to 16x16."""
+    if not np.any(density32 > 0.0):
+        z = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32)
+        return z, z.copy()
+    # Sobel-like 3x3 finite difference on 32x32 density
+    pad = np.pad(density32, 1, mode="edge")
+    gx = np.abs(
+        (pad[:-2, 2:] + 2.0 * pad[1:-1, 2:] + pad[2:, 2:])
+        - (pad[:-2, :-2] + 2.0 * pad[1:-1, :-2] + pad[2:, :-2])
+    )
+    gy = np.abs(
+        (pad[2:, :-2] + 2.0 * pad[2:, 1:-1] + pad[2:, 2:])
+        - (pad[:-2, :-2] + 2.0 * pad[:-2, 1:-1] + pad[:-2, 2:])
+    )
+    # Horizontal bar/barrier has strong vertical density jump (gy >> gx).
+    # Vertical edge/doorway has strong horizontal density jump (gx >> gy).
+    mag = gx + gy
+    active = mag >= 4.0
+    horiz32 = np.where(active & (gy > 1.4 * gx), gy / np.maximum(mag, 1e-6), 0.0).astype(np.float32)
+    vert32 = np.where(active & (gx > 1.4 * gy), gx / np.maximum(mag, 1e-6), 0.0).astype(np.float32)
+    horiz16 = horiz32.reshape(IRIS_GRID_H, 2, IRIS_GRID_W, 2).max(axis=(1, 3))
+    vert16 = vert32.reshape(IRIS_GRID_H, 2, IRIS_GRID_W, 2).max(axis=(1, 3))
+    return np.clip(horiz16, 0.0, 1.0), np.clip(vert16, 0.0, 1.0)
+
+
+def _extract_blobs_and_density_32(
     wx: np.ndarray,
     wy: np.ndarray,
     cfg: ClusterTtcConfig,
-) -> list[BlobDetection]:
+) -> tuple[list[BlobDetection], np.ndarray]:
     """Bin warped events into 32x32, subtract bg quantile, CCL-8, reject 1D stripes."""
-    if wx.size < cfg.min_blob_events:
-        return []
+    density = np.zeros((GRID_C, GRID_C), dtype=np.float32)
+    if wx.size == 0:
+        return [], density
 
     gx = np.clip((wx / CELL_C_W).astype(np.int32), 0, GRID_C - 1)
     gy = np.clip((wy / CELL_C_H).astype(np.int32), 0, GRID_C - 1)
-    density = np.zeros((GRID_C, GRID_C), dtype=np.float32)
     np.add.at(density, (gy, gx), 1.0)
+    if wx.size < cfg.min_blob_events:
+        return [], density
 
     # Adaptive per-window background quantile subtraction (kills uniform stripe snow)
     bg_q = float(np.percentile(density, cfg.bg_quantile))
     th = max(cfg.min_cell_events, bg_q)
     mask = density > th
     if not np.any(mask):
-        return []
+        return [], density
 
     # Pure-NumPy iterative 8-connected components on 32x32 grid
     labels = np.zeros((GRID_C, GRID_C), dtype=np.int32)
@@ -216,11 +241,11 @@ def _extract_blobs_32(
         next_lbl += 1
 
     if not blobs_cells:
-        return []
+        return [], density
 
     ev_lbl = labels[gy, gx]
     dets: list[BlobDetection] = []
-    for lbl_idx, (c_ys, c_xs) in enumerate(blobs_cells):
+    for c_ys, c_xs in blobs_cells:
         lbl_val = int(labels[c_ys[0], c_xs[0]])
         m_ev = ev_lbl == lbl_val
         n_ev = int(np.sum(m_ev))
@@ -263,6 +288,12 @@ def _extract_blobs_32(
                 cells_x=c_xs,
             )
         )
+    return dets, density
+
+
+def _extract_blobs_32(wx: np.ndarray, wy: np.ndarray, cfg: ClusterTtcConfig) -> list[BlobDetection]:
+    """Backward-compatible helper returning detected blobs only."""
+    dets, _ = _extract_blobs_and_density_32(wx, wy, cfg)
     return dets
 
 
@@ -329,7 +360,8 @@ class CausalClusterTtcTracker:
             yw = np.empty(0, dtype=np.float64)
 
         # 2. Extract 32x32 connected blobs and reject 1D stripes via covariance ratio
-        dets = _extract_blobs_32(xw, yw, cfg)
+        dets, density32 = _extract_blobs_and_density_32(xw, yw, cfg)
+        horiz16, vert16 = _compute_density_edges_16(density32)
 
         # 3. Greedy nearest-centroid frame-to-frame matching (no future Hungarian)
         matched_det = [False] * len(dets)
@@ -351,32 +383,45 @@ class CausalClusterTtcTracker:
             det = dets[di]
             a_c = cfg.centroid_alpha
             a_r = cfg.radius_alpha
+            prev_cx, prev_cy = sl.cx, sl.cy
             sl.cx = (1.0 - a_c) * sl.cx + a_c * det.cx
             sl.cy = (1.0 - a_c) * sl.cy + a_c * det.cy
-            sl.radius_prev = sl.radius
-            sl.radius = (1.0 - a_r) * sl.radius + a_r * det.radius_rms
-            # Guard against merge/split jump spikes (only compare consistent blob area)
+            vx_inst = (sl.cx - prev_cx) / dt
+            vy_inst = (sl.cy - prev_cy) / dt
+            sl.vx_ema = (1.0 - a_c) * sl.vx_ema + a_c * vx_inst
+            sl.vy_ema = (1.0 - a_c) * sl.vy_ema + a_c * vy_inst
+
+            # Guard merge/split spikes STRICTLY BEFORE updating sl.radius or log_r_hist
             prev_c = max(1, sl.n_cells)
             jump_frac = abs(det.n_cells - prev_c) / float(prev_c)
             sl.n_cells = det.n_cells
-            if jump_frac <= cfg.max_cell_jump_frac:
+            if jump_frac > cfg.max_cell_jump_frac:
+                # Cleanly re-seed radius & OLS history so spiked blob never poisons t+1
+                sl.radius = det.radius_rms
+                sl.radius_prev = det.radius_rms
+                sl.t_hist = [float(t_now_s)]
+                sl.log_r_hist = [float(np.log(max(det.radius_rms, cfg.r_min_px)))]
+                sl.s_ema = 0.0
+            else:
+                sl.radius_prev = sl.radius
+                sl.radius = (1.0 - a_r) * sl.radius + a_r * det.radius_rms
                 sl.t_hist.append(float(t_now_s))
                 sl.log_r_hist.append(float(np.log(max(sl.radius, cfg.r_min_px))))
                 if len(sl.t_hist) > cfg.slope_window:
                     del sl.t_hist[0]
                     del sl.log_r_hist[0]
-            if len(sl.t_hist) >= 3:
-                th_a = np.asarray(sl.t_hist, dtype=np.float64)
-                lr_a = np.asarray(sl.log_r_hist, dtype=np.float64)
-                tm = float(np.mean(th_a))
-                lrm = float(np.mean(lr_a))
-                dt_c = th_a - tm
-                den = float(np.sum(dt_c * dt_c))
-                s_inst = float(np.sum(dt_c * (lr_a - lrm)) / den) if den > 1e-9 else 0.0
-            else:
-                s_inst = (sl.radius - sl.radius_prev) / (dt * max(sl.radius_prev, cfg.r_min_px))
-            s_inst = float(np.clip(s_inst, -3.0, 6.0))
-            sl.s_ema = (1.0 - cfg.s_alpha) * sl.s_ema + cfg.s_alpha * s_inst
+                if len(sl.t_hist) >= 3:
+                    th_a = np.asarray(sl.t_hist, dtype=np.float64)
+                    lr_a = np.asarray(sl.log_r_hist, dtype=np.float64)
+                    tm = float(np.mean(th_a))
+                    lrm = float(np.mean(lr_a))
+                    dt_c = th_a - tm
+                    den = float(np.sum(dt_c * dt_c))
+                    s_inst = float(np.sum(dt_c * (lr_a - lrm)) / den) if den > 1e-9 else 0.0
+                else:
+                    s_inst = (sl.radius - sl.radius_prev) / (dt * max(sl.radius_prev, cfg.r_min_px))
+                s_inst = float(np.clip(s_inst, -3.0, 6.0))
+                sl.s_ema = (1.0 - cfg.s_alpha) * sl.s_ema + cfg.s_alpha * s_inst
             sl.age += 1
             sl.missed = 0
             sl.x0, sl.x1, sl.y0, sl.y1 = det.x0, det.x1, det.y0, det.y1
@@ -419,29 +464,36 @@ class CausalClusterTtcTracker:
             )
             self._next_id += 1
 
-        # 4. Project expanding blobs strictly onto overlapped 8x8 macro-cells (as 16x16 blocks)
+        # 4. Project tracked blobs strictly onto overlapped 8x8 macro-cells (as 16x16 blocks)
         div_map = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32)
+        vx_map = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32)
+        vy_map = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32)
         sae_proj = np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32)
         best_s = 0.0
         for sl in self._slots:
             if sl.missed > 0 or sl.age < cfg.min_track_age:
                 continue
+            gx0 = max(0, min(7, int(sl.x0 // 40.0)))
+            gx1 = max(0, min(7, int(sl.x1 // 40.0)))
+            gy0 = max(0, min(7, int(sl.y0 // 40.0)))
+            gy1 = max(0, min(7, int(sl.y1 // 40.0)))
+            # Project causal centroid velocity for all active tracks (enables LATERAL_FAST)
+            for gy8 in range(gy0, gy1 + 1):
+                for gx8 in range(gx0, gx1 + 1):
+                    r0, r1 = gy8 * 2, gy8 * 2 + 2
+                    c0, c1 = gx8 * 2, gx8 * 2 + 2
+                    if abs(sl.vx_ema) > abs(float(vx_map[r0, c0])):
+                        vx_map[r0:r1, c0:c1] = np.float32(sl.vx_ema)
+                    if abs(sl.vy_ema) > abs(float(vy_map[r0, c0])):
+                        vy_map[r0:r1, c0:c1] = np.float32(sl.vy_ema)
+
             s_pos = max(0.0, sl.s_ema)
             if s_pos > best_s:
                 best_s = s_pos
             if s_pos <= 0.0:
                 continue
-            # Equivalent isotropic 2D divergence: div_k = clip(2 * s_k, 0, 5)
-            # Project onto overlapped 8x8 macro-cells so VFT 2x2 mean equals div_k.
-            div_k = float(np.clip(2.0 * s_pos, 0.0, 5.0))
-            gx0 = max(0, min(7, int(sl.x0 // 40.0)))
-            gx1 = max(0, min(7, int(sl.x1 // 40.0)))
-            gy0 = max(0, min(7, int(sl.y0 // 40.0)))
-            gy1 = max(0, min(7, int(sl.y1 // 40.0)))
-            # Note: frozen VftEncoder requires >= 2 central 8x8 cells matching div role;
-            # map half-divergence s_pos for VFT thresholds (div_med=0.45) cleanly only
-            # when s_pos >= tau_div or let div_k drive exact physical looming.
-            val_cell = np.float32(np.clip(s_pos, 0.0, 5.0)) if s_pos < cfg.tau_div else np.float32(div_k)
+            # Consistent half-divergence s_k = 1 / TTC (monotone, continuous — zero 2x jump at tau_div)
+            val_cell = np.float32(np.clip(s_pos, 0.0, 5.0))
             for gy8 in range(gy0, gy1 + 1):
                 for gx8 in range(gx0, gx1 + 1):
                     r0, r1 = gy8 * 2, gy8 * 2 + 2
@@ -457,11 +509,11 @@ class CausalClusterTtcTracker:
         obs = Stage1GridObs(
             t_s=float(t_now_s),
             div_map=div_map,
-            vx_comp=np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32),
-            vy_comp=np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32),
+            vx_comp=vx_map,
+            vy_comp=vy_map,
             sae_act=np.where(div_map > 0.0, sae_proj, sae_act.astype(np.float32)),
-            horiz_edge=np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32),
-            vert_edge=np.zeros((IRIS_GRID_H, IRIS_GRID_W), dtype=np.float32),
+            horiz_edge=horiz16,
+            vert_edge=vert16,
             ttc_est_ms=ttc_ms,
         )
         return obs, float(best_s), len(dets)
